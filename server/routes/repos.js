@@ -703,34 +703,33 @@ router.post("/:id/analyze", async (req, res, next) => {
     repoDoc.analysisError = null;
     await repoDoc.save();
 
-    try {
-      const token = decryptToken(req.user.accessToken);
-      const { analysisDocs, unsupportedFiles, skippedFiles, totalFiles } = await analyzeRepository(repoDoc, token);
-
-      repoDoc.analysisStatus = "complete";
-      repoDoc.analysisCompletedAt = new Date();
-      await repoDoc.save();
-
-      const summary = buildAnalysisSummary(analysisDocs, totalFiles);
-      summary.unsupportedFiles = unsupportedFiles;
-      summary.message = analysisMessage(summary);
-      if (skippedFiles.length > 0) {
-        summary.message = summary.message
-          ? `${summary.message} ${skippedFiles.length} file(s) skipped — their source is no longer accessible on GitHub.`
-          : `${skippedFiles.length} file(s) skipped because their source is no longer accessible on GitHub.`;
-      }
-      res.status(201).json({
-        repository: serializeRepo(repoDoc),
-        summary,
-        files: analysisDocs.map(serializeAnalysisFile),
-        skipped: skippedFiles,
+    // Analysis runs in the background: parsing+linting a whole repo inside one
+    // HTTP request exceeds proxy timeouts (502s) on larger repositories.
+    // Clients poll GET /:id/analysis and watch analysisStatus. If the process
+    // restarts mid-job the status stays "analyzing" and re-running overwrites it.
+    const token = decryptToken(req.user.accessToken);
+    analyzeRepository(repoDoc, token)
+      .then(async () => {
+        repoDoc.analysisStatus = "complete";
+        repoDoc.analysisCompletedAt = new Date();
+        repoDoc.analysisError = null;
+        await repoDoc.save();
+      })
+      .catch(async (err) => {
+        console.error("Background analysis failed:", err);
+        try {
+          repoDoc.analysisStatus = "failed";
+          repoDoc.analysisError = err.message;
+          await repoDoc.save();
+        } catch {
+          /* ignore secondary failure */
+        }
       });
-    } catch (err) {
-      repoDoc.analysisStatus = "failed";
-      repoDoc.analysisError = err.message;
-      await repoDoc.save();
-      throw err;
-    }
+
+    return res.status(202).json({
+      status: "analyzing",
+      repository: serializeRepo(repoDoc),
+    });
   } catch (err) {
     next(err);
   }

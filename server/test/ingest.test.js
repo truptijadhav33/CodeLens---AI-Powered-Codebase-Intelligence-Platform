@@ -413,3 +413,59 @@ test("issues: severity accepts a comma list (important = high,medium)", async (t
   assert.equal(highData.total, 1);
   assert.equal(highData.issues[0].severity, "high");
 });
+
+test("analyze: returns 202 and completes in the background", async (t) => {
+  const mongo = await MongoMemoryServer.create();
+  await mongoose.connect(mongo.getUri());
+  t.after(async () => {
+    await mongoose.disconnect();
+    await mongo.stop();
+  });
+
+  const github = {
+    getRepo: async () => ({ id: "123" }),
+    getFileTree: async () => [],
+    getBlobContent: async () => "",
+    getFileContent: async () => {
+      throw new Error("content is stored, should not refetch");
+    },
+    GitHubError: class GitHubError extends Error { constructor(status, message) { super(message); this.status = status; } },
+  };
+
+  const { server, baseUrl, User, Repository, RepositoryFile } = await setup({ githubImpl: github });
+  t.after(() => new Promise((r) => server.close(r)));
+
+  const user = await new User({ githubId: "1", username: "tester", avatarUrl: "x", accessToken: "tok" }).save();
+  const repo = await new Repository({
+    ownerUserId: user._id,
+    githubRepoId: "123",
+    owner: "octo",
+    name: "demo",
+    fullName: "octo/demo",
+    status: "complete",
+  }).save();
+  await new RepositoryFile({
+    repositoryId: repo._id,
+    path: "index.js",
+    type: "file",
+    size: 24,
+    content: "function add(a, b) { return a + b; }\n",
+  }).save();
+
+  const res = await fetch(`${baseUrl}/api/repos/${repo._id}/analyze`, { method: "POST" });
+  const data = await res.json();
+  assert.equal(res.status, 202, JSON.stringify(data));
+  assert.equal(data.status, "analyzing");
+
+  // Poll like the UI does until the background job completes.
+  let analysis = null;
+  for (let i = 0; i < 40; i++) {
+    const poll = await fetch(`${baseUrl}/api/repos/${repo._id}/analysis`);
+    analysis = await poll.json();
+    if (analysis.repository.analysisStatus === "complete") break;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  assert.equal(analysis.repository.analysisStatus, "complete");
+  assert.equal(analysis.summary.analyzedFiles, 1);
+  assert.equal(analysis.files.length, 1);
+});

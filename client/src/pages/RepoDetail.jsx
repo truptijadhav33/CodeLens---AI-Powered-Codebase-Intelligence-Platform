@@ -67,6 +67,22 @@ export default function RepoDetail() {
     };
   }, [id]);
 
+  // Analysis runs in the background on the server (202 + poll) so large repos
+  // don't die on proxy timeouts. Polls until complete/failed.
+  async function runAnalysisAndWait() {
+    await apiFetch(`/api/repos/${id}/analyze`, { method: "POST" });
+    const deadline = Date.now() + 4 * 60 * 1000;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 3000));
+      const data = await apiFetch(`/api/repos/${id}/analysis`);
+      if (data.repository.analysisStatus === "complete") return data;
+      if (data.repository.analysisStatus === "failed") {
+        throw new Error("Analysis failed on the server — check Render logs, then try again.");
+      }
+    }
+    throw new Error("Analysis is still running — wait a minute and reopen this tab.");
+  }
+
   // One button instead of hunting through tabs: analyse → detect issues →
   // prepare embeddings, in order, with the current step shown to the user.
   async function handleUpdateAll() {
@@ -74,7 +90,7 @@ export default function RepoDetail() {
     setUpdateError(null);
     setUpdateStatus("Analysing code…");
     try {
-      const data = await apiFetch(`/api/repos/${id}/analyze`, { method: "POST" });
+      const data = await runAnalysisAndWait();
       setAnalysis(data);
       setUpdateStatus("Finding important issues…");
       await apiFetch(`/api/repos/${id}/detect-issues`, { method: "POST" });
@@ -99,7 +115,7 @@ export default function RepoDetail() {
     setAnalyzing(true);
     setAnalysisError(null);
     try {
-      const data = await apiFetch(`/api/repos/${id}/analyze`, { method: "POST" });
+      const data = await runAnalysisAndWait();
       setAnalysis(data);
     } catch (err) {
       setAnalysisError(err.message);
