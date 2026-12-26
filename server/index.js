@@ -57,6 +57,19 @@ app.use((req, res, next) => {
   next();
 });
 
+// TEMPORARY DIAGNOSTIC — remove after verifying production req.ip.
+app.use((req, res, next) => {
+  if (req.headers["x-codelens-diag"] === "2a248775067922febcad36e770367e66") {
+    return res.json({
+      ip: req.ip,
+      xff: req.headers["x-forwarded-for"],
+      remoteAddress: req.socket?.remoteAddress,
+      trustProxyHops: TRUST_PROXY_HOPS,
+    });
+  }
+  next();
+});
+
 app.get("/api/health", (_req, res) => {
   res.json({ status: "ok" });
 });
