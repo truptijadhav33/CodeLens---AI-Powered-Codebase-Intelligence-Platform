@@ -7,6 +7,7 @@ const cookieParser = require("cookie-parser");
 const mongoSanitize = require("express-mongo-sanitize");
 const authRoutes = require("./routes/auth");
 const repoRoutes = require("./routes/repos");
+const { errorHandler } = require("./middleware/errorHandler");
 const { recoverInterruptedJobs } = require("./services/jobRecovery");
 
 const app = express();
@@ -63,10 +64,7 @@ app.get("/api/health", (_req, res) => {
 app.use("/auth", authRoutes);
 app.use("/api/repos", repoRoutes);
 
-app.use((err, _req, res, _next) => {
-  console.error("Unhandled error:", err);
-  res.status(500).json({ error: "Internal server error" });
-});
+app.use(errorHandler);
 
 const MONGODB_URI = process.env.MONGODB_URI;
 
