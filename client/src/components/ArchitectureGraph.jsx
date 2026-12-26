@@ -197,7 +197,7 @@ export default function ArchitectureGraph({ repoId }) {
       <div className="rounded-lg border border-amber-900/60 bg-amber-950/30 px-4 py-6 text-center">
         <p className="text-sm text-amber-300">{error}</p>
         {isNoAnalysis && (
-          <p className="mt-1 text-xs text-amber-400/70">Run code analysis first, then revisit this tab.</p>
+          <p className="mt-1 text-xs text-amber-400/70">Click Prepare above first, then revisit this tab.</p>
         )}
       </div>
     );

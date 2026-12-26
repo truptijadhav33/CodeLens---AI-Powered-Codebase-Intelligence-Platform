@@ -1,10 +1,8 @@
 import { useEffect, useState } from "react";
 import apiFetch from "../lib/api";
 
-export default function AskTab({ repoId }) {
+export default function AskTab({ repoId, refreshKey = 0 }) {
   const [embedStatus, setEmbedStatus] = useState(null);
-  const [embedding, setEmbedding] = useState(false);
-  const [embedError, setEmbedError] = useState(null);
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
@@ -29,42 +27,11 @@ export default function AskTab({ repoId }) {
 
   useEffect(() => {
     loadEmbedStatus();
-  }, [repoId]);
+  }, [repoId, refreshKey]);
 
   useEffect(() => {
     if (embedStatus?.embeddingStatus === "complete") loadHistory();
-  }, [embedStatus?.embeddingStatus]);
-
-  async function handleGenerateEmbeddings() {
-    setEmbedding(true);
-    setEmbedError(null);
-    try {
-      await apiFetch(`/api/repos/${repoId}/embed`, { method: "POST" });
-      await loadEmbedStatus();
-    } catch (e) {
-      if (/already exist/.test(e.message)) {
-        setEmbedError(e.message + " (use re-generate if needed)");
-        await loadEmbedStatus();
-      } else {
-        setEmbedError(e.message);
-      }
-    } finally {
-      setEmbedding(false);
-    }
-  }
-
-  async function handleForceRegenerate() {
-    setEmbedding(true);
-    setEmbedError(null);
-    try {
-      await apiFetch(`/api/repos/${repoId}/embed?force=true`, { method: "POST" });
-      await loadEmbedStatus();
-    } catch (e) {
-      setEmbedError(e.message);
-    } finally {
-      setEmbedding(false);
-    }
-  }
+  }, [embedStatus?.embeddingStatus, refreshKey]);
 
   async function handleSend(e) {
     e.preventDefault();
@@ -112,47 +79,25 @@ export default function AskTab({ repoId }) {
   }
 
   if (embedStatus.embeddingStatus !== "complete") {
+    const preparing = embedStatus.embeddingStatus === "embedding";
     return (
       <div className="rounded-lg border border-amber-900/60 bg-amber-950/30 px-6 py-8 text-center">
-        <p className="text-sm font-medium text-amber-300">Embeddings not ready</p>
-        <p className="mt-1 text-xs text-amber-400/70">
-          Generate embeddings first — this chunks your JS/TS + markdown files and indexes them for semantic search.
+        <p className="text-sm font-medium text-amber-300">
+          {preparing ? "Preparing Ask…" : "Ask is not ready yet"}
         </p>
-        <div className="mt-4 flex justify-center gap-2">
-          <button
-            onClick={handleGenerateEmbeddings}
-            disabled={embedding}
-            className="rounded-lg bg-white px-4 py-2 text-sm font-semibold text-gray-950 hover:bg-gray-200 disabled:opacity-50"
-          >
-            {embedding ? "Generating…" : "Generate embeddings"}
-          </button>
-          {embedStatus.embeddingCount > 0 && (
-            <button
-              onClick={handleForceRegenerate}
-              disabled={embedding}
-              className="rounded-lg border border-amber-800 px-4 py-2 text-sm text-amber-300 hover:bg-amber-950/50 disabled:opacity-50"
-            >
-              Re-generate
-            </button>
-          )}
-        </div>
-        {embedError && <p className="mt-3 text-xs text-red-400">{embedError}</p>}
-        {embedStatus.embeddingCount > 0 && (
-          <p className="mt-2 text-xs text-gray-500">{embedStatus.embeddingCount} chunks from previous run still stored.</p>
-        )}
+        <p className="mt-1 text-xs text-amber-400/70">
+          {preparing
+            ? "Indexing code in the background — check the progress above."
+            : "Click Prepare above to analyse this repository and index its code for questions."}
+        </p>
       </div>
     );
   }
 
   return (
     <div className="flex h-[560px] flex-col rounded-lg border border-gray-800 bg-gray-950">
-      <div className="flex items-center justify-between border-b border-gray-800 px-4 py-2 text-xs text-gray-500">
-        <span>
-          {embedStatus.embeddingCount} chunks indexed · {embedStatus.model || "gemini-embedding-001"} · 768d
-        </span>
-        <button onClick={handleForceRegenerate} disabled={embedding} className="text-amber-400 hover:text-amber-300 disabled:opacity-50">
-          {embedding ? "Re-generating…" : "Re-generate embeddings"}
-        </button>
+      <div className="border-b border-gray-800 px-4 py-2 text-xs text-gray-500">
+        {embedStatus.embeddingCount} code passages indexed
       </div>
 
       <div className="flex-1 space-y-3 overflow-auto p-4">
@@ -187,7 +132,7 @@ export default function AskTab({ repoId }) {
           onChange={(e) => setInput(e.target.value)}
           placeholder="Ask about this codebase…"
           className="flex-1 rounded-lg border border-gray-700 bg-gray-900 px-3 py-2 text-sm text-white placeholder:text-gray-500 focus:border-blue-500 focus:outline-none"
-          disabled={sending || embedding}
+          disabled={sending}
         />
         <button
           type="submit"

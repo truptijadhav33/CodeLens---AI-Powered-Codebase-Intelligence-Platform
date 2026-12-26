@@ -42,7 +42,7 @@ function detailSummary(issue) {
   }
 }
 
-export default function IssuesTab({ repoId }) {
+export default function IssuesTab({ repoId, refreshKey = 0 }) {
   const [issues, setIssues] = useState([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
@@ -53,7 +53,6 @@ export default function IssuesTab({ repoId }) {
   const [severityFilter, setSeverityFilter] = useState("high,medium");
   const [summary, setSummary] = useState(null);
   const [loading, setLoading] = useState(false);
-  const [detecting, setDetecting] = useState(false);
   const [error, setError] = useState(null);
   const [expanded, setExpanded] = useState(new Set());
   const [explainingId, setExplainingId] = useState(null);
@@ -83,24 +82,9 @@ export default function IssuesTab({ repoId }) {
 
   useEffect(() => {
     loadIssues(1);
-  }, [loadIssues]);
+  }, [loadIssues, refreshKey]);
 
-  const hasEverDetected = summary !== null && (summary.total > 0 || issues.length > 0 || total > 0);
   const empty = summary?.total === 0;
-
-  async function runDetection() {
-    setDetecting(true);
-    setError(null);
-    try {
-      await apiFetch(`/api/repos/${repoId}/detect-issues`, { method: "POST" });
-      setExpanded(new Set());
-      await loadIssues(1);
-    } catch (e) {
-      setError(e.message);
-    } finally {
-      setDetecting(false);
-    }
-  }
 
   async function loadMore() {
     setLoadingMore(true);
@@ -145,20 +129,11 @@ export default function IssuesTab({ repoId }) {
 
   return (
     <div className="mt-4">
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <h2 className="text-lg font-semibold">Important issues</h2>
-          <p className="mt-1 text-xs text-gray-500">
-            High and medium severity findings that usually need attention. Low-severity tips are hidden by default — pick “All severities” to see them.
-          </p>
-        </div>
-        <button
-          onClick={runDetection}
-          disabled={detecting}
-          className="rounded-lg bg-white px-4 py-2 text-sm font-semibold text-gray-950 transition hover:bg-gray-200 disabled:opacity-50"
-        >
-          {detecting ? "Detecting…" : hasEverDetected ? "Re-detect issues" : "Run issue detection"}
-        </button>
+      <div>
+        <h2 className="text-lg font-semibold">Important issues</h2>
+        <p className="mt-1 text-xs text-gray-500">
+          High and medium severity findings that usually need attention. Low-severity tips are hidden by default — pick “All severities” to see them.
+        </p>
       </div>
 
       {error && (
@@ -175,7 +150,7 @@ export default function IssuesTab({ repoId }) {
         <div className="mt-6 rounded-lg border border-gray-800 bg-gray-950 px-6 py-10 text-center">
           <p className="text-sm text-gray-400">No issues detected yet for this repository.</p>
           <p className="mt-1 text-xs text-gray-600">
-            Run issue detection to scan lint findings, complexity, missing tests, dependency risk, and possible duplication.
+            Click Prepare above to scan lint findings, complexity, missing tests, dependency risk, and possible duplication.
           </p>
         </div>
       )}

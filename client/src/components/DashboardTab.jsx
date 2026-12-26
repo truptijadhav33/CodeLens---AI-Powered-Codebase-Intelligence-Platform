@@ -7,14 +7,6 @@ const SEVERITY = [
   { key: "low", label: "Low", dot: "bg-sky-500", bar: "bg-sky-500", text: "text-sky-400" },
 ];
 
-const QUICK_LINKS = [
-  ["analysis", "Code analysis", "Parsing, complexity, ESLint"],
-  ["architecture", "Architecture", "Dependency graph"],
-  ["issues", "Issues", "Technical debt + explanations"],
-  ["docs", "Docs", "AI-generated documentation"],
-  ["ask", "Ask", "Chat with the codebase"],
-];
-
 function healthLabel(bySeverity) {
   if (bySeverity.high > 0) return { label: "Needs attention", cls: "border-red-800 bg-red-950/40 text-red-300" };
   if (bySeverity.medium > 0) return { label: "Moderate", cls: "border-amber-800 bg-amber-950/40 text-amber-300" };
@@ -47,7 +39,7 @@ function DashboardSkeleton() {
   );
 }
 
-export default function DashboardTab({ repoId, onNavigate }) {
+export default function DashboardTab({ repoId, onNavigate, refreshKey = 0 }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
   const [reloadKey, setReloadKey] = useState(0);
@@ -67,7 +59,7 @@ export default function DashboardTab({ repoId, onNavigate }) {
     return () => {
       cancelled = true;
     };
-  }, [repoId, reloadKey]);
+  }, [repoId, reloadKey, refreshKey]);
 
   const retry = useCallback(() => setReloadKey((k) => k + 1), []);
 
@@ -94,14 +86,8 @@ export default function DashboardTab({ repoId, onNavigate }) {
       <div className="rounded-lg border border-dashed border-gray-800 p-10 text-center">
         <p className="text-gray-400">Nothing to summarize yet.</p>
         <p className="mt-1 text-sm text-gray-500">
-          Run code analysis to populate complexity, lint, issues, and dependencies.
+          Click Prepare above to populate complexity, lint, issues, and Ask.
         </p>
-        <button
-          onClick={() => onNavigate?.("analysis")}
-          className="mt-4 rounded-lg bg-white px-4 py-2 text-sm font-semibold text-gray-950 transition hover:bg-gray-200"
-        >
-          Go to Code analysis
-        </button>
       </div>
     );
   }
@@ -288,21 +274,6 @@ export default function DashboardTab({ repoId, onNavigate }) {
         </div>
       </div>
 
-      <div className="mt-6">
-        <h3 className="text-sm font-semibold text-gray-200">Explore</h3>
-        <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-          {QUICK_LINKS.map(([key, label, desc]) => (
-            <button
-              key={key}
-              onClick={() => onNavigate?.(key)}
-              className="rounded-lg border border-gray-800 bg-gray-900 p-4 text-left transition hover:border-gray-600"
-            >
-              <p className="text-sm font-medium text-white">{label}</p>
-              <p className="mt-0.5 text-xs text-gray-500">{desc}</p>
-            </button>
-          ))}
-        </div>
-      </div>
     </div>
   );
 }

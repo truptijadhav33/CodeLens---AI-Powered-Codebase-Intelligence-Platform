@@ -32,7 +32,7 @@ export default function MyRepositories() {
         const data = await apiFetch("/api/repos/mine");
         if (!cancelled) setRepos(data.repos || []);
       } catch (err) {
-        if (!cancelled) setError(err.message);
+        if (!cancelled) setError({ message: err.message, code: err.code });
       }
     })();
     return () => {
@@ -51,13 +51,23 @@ export default function MyRepositories() {
 
       {error && (
         <div className="mt-4 rounded-lg border border-red-900 bg-red-950/40 px-4 py-3 text-sm text-red-300">
-          <p>{error}</p>
-          <button
-            onClick={retry}
-            className="mt-2 rounded-lg border border-red-800 px-3 py-1.5 text-xs text-red-200 transition hover:bg-red-900/40"
-          >
-            Retry
-          </button>
+          <p>{error.message}</p>
+          <div className="mt-2 flex items-center gap-2">
+            <button
+              onClick={retry}
+              className="rounded-lg border border-red-800 px-3 py-1.5 text-xs text-red-200 transition hover:bg-red-900/40"
+            >
+              Retry
+            </button>
+            {error.code === "GITHUB_AUTH_EXPIRED" && (
+              <a
+                href="/auth/github"
+                className="rounded-lg bg-white px-3 py-1.5 text-xs font-semibold text-gray-950 transition hover:bg-gray-200"
+              >
+                Sign in with GitHub again
+              </a>
+            )}
+          </div>
         </div>
       )}
 

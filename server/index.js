@@ -7,6 +7,8 @@ const cookieParser = require("cookie-parser");
 const mongoSanitize = require("express-mongo-sanitize");
 const authRoutes = require("./routes/auth");
 const repoRoutes = require("./routes/repos");
+const { errorHandler } = require("./middleware/errorHandler");
+const { recoverInterruptedJobs } = require("./services/jobRecovery");
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -62,17 +64,21 @@ app.get("/api/health", (_req, res) => {
 app.use("/auth", authRoutes);
 app.use("/api/repos", repoRoutes);
 
-app.use((err, _req, res, _next) => {
-  console.error("Unhandled error:", err);
-  res.status(500).json({ error: "Internal server error" });
-});
+app.use(errorHandler);
 
 const MONGODB_URI = process.env.MONGODB_URI;
 
 if (MONGODB_URI) {
   mongoose
     .connect(MONGODB_URI)
-    .then(() => console.log("Connected to MongoDB"))
+    .then(async () => {
+      console.log("Connected to MongoDB");
+      try {
+        await recoverInterruptedJobs();
+      } catch (err) {
+        console.error("Job recovery error:", err.message);
+      }
+    })
     .catch((err) => console.error("MongoDB connection error:", err.message));
 } else {
   console.warn("MONGODB_URI not set — skipping database connection");

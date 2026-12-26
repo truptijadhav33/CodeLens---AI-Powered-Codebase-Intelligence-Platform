@@ -42,9 +42,12 @@ const repositorySchema = new mongoose.Schema(
       enum: ["none", "embedding", "complete", "failed"],
       default: "none",
     },
+    embeddingStartedAt: Date,
+    embeddingRunId: String,
     embeddingCompletedAt: Date,
     embeddingError: String,
     embeddingCount: { type: Number, default: 0 },
+    embeddingResult: mongoose.Schema.Types.Mixed,
   },
   { timestamps: true }
 );
