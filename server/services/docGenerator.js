@@ -6,6 +6,7 @@ const { generateText } = require("./gemini");
 const { retrieveRelevantChunks } = require("./retrieval");
 const { activeFileFilter, activeVersionFilter } = require("./activeFiles");
 const { redactSecrets } = require("./secretRedaction");
+const { wrapUntrustedContent } = require("./promptSecurity");
 const { SRC_RE, TEST_FILE_RE } = require("./issueDetection");
 
 const SECTION_TYPES = ["overview", "architecture", "api", "modules", "setup", "contributing"];
@@ -526,7 +527,7 @@ const CONTEXT_BUILDERS = {
 function buildSectionPrompt(sectionType, ctx) {
   const buildPrompt = PROMPT_BUILDERS[sectionType];
   if (!buildPrompt) throw new Error(`Unknown section type: ${sectionType}`);
-  const safeContext = { ...ctx, contextText: redactSecrets(ctx?.contextText || "") };
+  const safeContext = { ...ctx, contextText: wrapUntrustedContent(redactSecrets(ctx?.contextText || "")) };
   return buildPrompt(safeContext);
 }
 
