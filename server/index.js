@@ -8,6 +8,7 @@ const mongoSanitize = require("express-mongo-sanitize");
 const authRoutes = require("./routes/auth");
 const repoRoutes = require("./routes/repos");
 const { errorHandler } = require("./middleware/errorHandler");
+const { createOriginGuard } = require("./middleware/originGuard");
 const { recoverInterruptedJobs } = require("./services/jobRecovery");
 
 const app = express();
@@ -57,6 +58,9 @@ app.use((req, res, next) => {
   }
   next();
 });
+
+// Cookie-authenticated mutations must originate from the configured frontend.
+app.use(createOriginGuard(process.env.CLIENT_ORIGIN || "http://localhost:5173"));
 
 app.get("/api/health", (_req, res) => {
   res.json({ status: "ok" });
