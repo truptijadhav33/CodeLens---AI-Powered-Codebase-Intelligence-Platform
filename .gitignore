@@ -19,3 +19,6 @@ server/.env.local
 # Credentials
 atlas-credentials.env
 github credentials.txt
+
+# Generated perf output
+perf/results.json
