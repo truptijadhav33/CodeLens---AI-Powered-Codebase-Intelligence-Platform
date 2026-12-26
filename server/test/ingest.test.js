@@ -469,3 +469,132 @@ test("analyze: returns 202 and completes in the background", async (t) => {
   assert.equal(analysis.summary.analyzedFiles, 1);
   assert.equal(analysis.files.length, 1);
 });
+
+test("ingest: blobs fetch with concurrency 5, enforce MAX_FILE_BYTES and preserve order", async (t) => {
+  const mongo = await MongoMemoryServer.create();
+  await mongoose.connect(mongo.getUri());
+  t.after(async () => {
+    await mongoose.disconnect();
+    await mongo.stop();
+  });
+
+  process.env.INGEST_BLOB_CONCURRENCY = "5";
+  const tree = Array.from({ length: 20 }, (_, i) => ({
+    path: `file-${String(i).padStart(2, "0")}.js`,
+    type: "blob",
+    size: 12,
+    sha: `sha-${i}`,
+  }));
+  // One oversized file must be skipped before any blob fetch.
+  tree.push({ path: "huge.js", type: "blob", size: 600 * 1024, sha: "sha-huge" });
+
+  const fetched = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const github = {
+    getRepo: async () => ({
+      id: "123",
+      owner: "octo",
+      name: "demo",
+      fullName: "octo/demo",
+      description: "",
+      language: "JavaScript",
+      defaultBranch: "main",
+      isPrivate: false,
+      topics: [],
+      starCount: 0,
+      avatarUrl: null,
+    }),
+    getFileTree: async () => tree,
+    getBlobContent: async (_token, _owner, _repo, sha) => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      fetched.push(sha);
+      await new Promise((r) => setTimeout(r, 25));
+      inFlight--;
+      return `// ${sha}\n`;
+    },
+    GitHubError: class GitHubError extends Error { constructor(status, message) { super(message); this.status = status; } },
+  };
+
+  const { server, baseUrl, User, Repository, RepositoryFile } = await setup({ githubImpl: github });
+  t.after(() => new Promise((r) => server.close(r)));
+  await new User({ githubId: "1", username: "tester", avatarUrl: "x", accessToken: "tok" }).save();
+
+  const res = await fetch(`${baseUrl}/api/repos/ingest`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ owner: "octo", repo: "demo" }),
+  });
+  const data = await res.json();
+  assert.equal(res.status, 201, JSON.stringify(data));
+  assert.equal(data.repository.fileCount, 20);
+  assert.equal(fetched.length, 20);
+  assert.ok(!fetched.includes("sha-huge"), "oversized file must not be fetched");
+  assert.equal(maxInFlight, 5, `expected concurrency 5, saw ${maxInFlight}`);
+
+  const stored = await RepositoryFile.find({ repositoryId: data.repository.id }).sort({ path: 1 }).lean();
+  assert.equal(stored.length, 20);
+  assert.deepEqual(stored.map((f) => f.path), tree.slice(0, 20).map((f) => f.path));
+  assert.ok(stored.every((f) => f.ingestionVersion === 1));
+  const repo = await Repository.findById(data.repository.id).lean();
+  assert.equal(repo.status, "complete");
+});
+
+test("ingest: blob failure releases claim and keeps previous active files", async (t) => {
+  const mongo = await MongoMemoryServer.create();
+  await mongoose.connect(mongo.getUri());
+  t.after(async () => {
+    await mongoose.disconnect();
+    await mongo.stop();
+  });
+
+  let failBlobs = false;
+  const github = {
+    getRepo: async () => ({
+      id: "123",
+      owner: "octo",
+      name: "demo",
+      fullName: "octo/demo",
+      description: "",
+      language: "JavaScript",
+      defaultBranch: "main",
+      isPrivate: false,
+      topics: [],
+      starCount: 0,
+      avatarUrl: null,
+    }),
+    getFileTree: async () => [
+      { path: "index.js", type: "blob", size: 10, sha: "sha-1" },
+      { path: "other.js", type: "blob", size: 10, sha: "sha-2" },
+    ],
+    getBlobContent: async (_token, _owner, _repo, sha) => {
+      if (failBlobs && sha === "sha-2") throw new Error("simulated blob fetch failure");
+      return `// ${sha}\n`;
+    },
+    GitHubError: class GitHubError extends Error { constructor(status, message) { super(message); this.status = status; } },
+  };
+
+  const { server, baseUrl, User, Repository, RepositoryFile } = await setup({ githubImpl: github });
+  t.after(() => new Promise((r) => server.close(r)));
+  await new User({ githubId: "1", username: "tester", avatarUrl: "x", accessToken: "tok" }).save();
+
+  const body = JSON.stringify({ owner: "octo", repo: "demo" });
+  const headers = { "Content-Type": "application/json" };
+  const first = await fetch(`${baseUrl}/api/repos/ingest`, { method: "POST", headers, body });
+  const firstData = await first.json();
+  assert.equal(first.status, 201, JSON.stringify(firstData));
+
+  failBlobs = true;
+  const second = await fetch(`${baseUrl}/api/repos/ingest`, { method: "POST", headers, body });
+  assert.equal(second.status, 500);
+
+  const repo = await Repository.findById(firstData.repository.id).lean();
+  assert.equal(repo.status, "complete");
+  assert.equal(repo.activeIngestionVersion, 1);
+  assert.match(repo.errorMessage, /simulated blob fetch failure/);
+
+  const stored = await RepositoryFile.find({ repositoryId: repo._id }).lean();
+  assert.equal(stored.length, 2);
+  assert.ok(stored.every((f) => f.ingestionVersion === 1));
+});

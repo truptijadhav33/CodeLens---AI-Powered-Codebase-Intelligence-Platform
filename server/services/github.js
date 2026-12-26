@@ -1,5 +1,42 @@
 const GITHUB_API = "https://api.github.com";
 
+// Shared cooldown across all in-flight GitHub calls. With concurrent blob
+// fetching, a 429/403 rate limit must pause every worker, not just the one that
+// received it — otherwise the remaining workers multiply the pressure.
+const MIN_BACKOFF_MS = Math.max(10, parseInt(process.env.GITHUB_BACKOFF_MIN_MS || "1000", 10) || 1000);
+const MAX_RATE_LIMIT_RETRIES = Math.max(0, parseInt(process.env.GITHUB_RATE_LIMIT_RETRIES || "3", 10) || 0);
+let cooldownUntil = 0;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRateLimit(res, body) {
+  if (res.status === 429) return true;
+  if (res.status !== 403) return false;
+  if (res.headers.get("x-ratelimit-remaining") === "0") return true;
+  const message = typeof body?.message === "string" ? body.message : "";
+  return /rate limit|secondary rate|abuse detection/i.test(message);
+}
+
+function backoffMs(res, body, attempt) {
+  const retryAfter = res.headers.get("retry-after");
+  if (retryAfter) {
+    const seconds = Number(retryAfter);
+    if (Number.isFinite(seconds)) return Math.max(MIN_BACKOFF_MS, seconds * 1000);
+    const date = Date.parse(retryAfter);
+    if (Number.isFinite(date)) return Math.max(MIN_BACKOFF_MS, date - Date.now());
+  }
+  const message = typeof body?.message === "string" ? body.message : "";
+  const mentioned = /retry after (\d+) seconds/i.exec(message);
+  if (mentioned) return Math.max(MIN_BACKOFF_MS, Number(mentioned[1]) * 1000);
+  const reset = Number(res.headers.get("x-ratelimit-reset"));
+  if (Number.isFinite(reset) && reset > 0) {
+    return Math.max(MIN_BACKOFF_MS, reset * 1000 - Date.now() + 1000);
+  }
+  return Math.max(MIN_BACKOFF_MS, 1000 * 2 ** attempt);
+}
+
 class GitHubError extends Error {
   constructor(status, message) {
     super(message);
@@ -18,15 +55,25 @@ function authHeaders(token) {
 
 async function ghFetch(token, url, options = {}) {
   const headers = { ...authHeaders(token), ...(options.headers || {}) };
-  const res = await fetch(url, { ...options, headers });
 
-  if (!res.ok) {
+  for (let attempt = 0; ; attempt++) {
+    const wait = cooldownUntil - Date.now();
+    if (wait > 0) await sleep(wait);
+
+    const res = await fetch(url, { ...options, headers });
+    if (res.ok) return res;
+
     const body = await res.json().catch(() => null);
     const message = body?.message || `GitHub API error ${res.status}`;
+    if (isRateLimit(res, body) && attempt < MAX_RATE_LIMIT_RETRIES) {
+      const delay = backoffMs(res, body, attempt);
+      cooldownUntil = Math.max(cooldownUntil, Date.now() + delay);
+      console.warn(`[github] rate limited (${res.status}) — shared backoff ${Math.round(delay / 1000)}s`);
+      continue;
+    }
+
     throw new GitHubError(res.status, message);
   }
-
-  return res;
 }
 
 function nextPageUrl(linkHeader) {

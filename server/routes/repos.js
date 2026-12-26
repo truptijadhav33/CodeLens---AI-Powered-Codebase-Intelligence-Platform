@@ -63,6 +63,11 @@ const lookupRateStore = new Map();
 
 const SEVERITY_RANK = { high: 0, medium: 1, low: 2 };
 
+function getBlobConcurrency() {
+  const parsed = parseInt(process.env.INGEST_BLOB_CONCURRENCY || "5", 10);
+  return Number.isFinite(parsed) ? Math.min(Math.max(parsed, 1), 10) : 5;
+}
+
 function checkRateLimit(store, userId, limit, windowMs) {
   const key = String(userId);
   const now = Date.now();
@@ -110,6 +115,7 @@ function serializeRepo(doc) {
     fileCount: doc.fileCount,
     totalSizeBytes: doc.totalSizeBytes,
     status: doc.status,
+    activeIngestionVersion: doc.activeIngestionVersion ?? 0,
     ingestedAt: doc.ingestedAt,
     errorMessage: doc.errorMessage,
     analysisStatus: doc.analysisStatus || "none",
@@ -374,6 +380,7 @@ router.get("/", async (req, res, next) => {
 const INGEST_STALE_MS = parseInt(process.env.INGEST_STALE_MS || String(15 * 60 * 1000), 10);
 
 router.post("/ingest", async (req, res, next) => {
+  const tIngest = Date.now();
   const { owner, repo } = req.body || {};
 
   const checked = validateOwnerRepo(owner, repo);
@@ -527,27 +534,48 @@ router.post("/ingest", async (req, res, next) => {
     }
 
     // Fetch content before touching existing file docs so a fetch failure does
-    // not wipe the previously-ingested files.
-    const files = [];
-    let skipped = 0;
+    // not wipe the previously-ingested files. A bounded worker pool keeps GitHub
+    // API pressure predictable (shared rate-limit backoff lives in services/github).
+    const tBlobs = Date.now();
+    const concurrency = getBlobConcurrency();
+    const candidates = [];
     for (const f of filtered) {
-      if (f.size > MAX_FILE_BYTES) {
-        skipped += 1;
-        continue;
+      if (f.size > MAX_FILE_BYTES) continue;
+      candidates.push(f);
+    }
+    const skipped = filtered.length - candidates.length;
+    const contents = new Array(candidates.length);
+    let nextBlob = 0;
+    async function fetchWorker() {
+      while (nextBlob < candidates.length) {
+        const idx = nextBlob++;
+        contents[idx] = await github.getBlobContent(token, meta.owner, meta.name, candidates[idx].sha);
       }
-      const content = await github.getBlobContent(token, meta.owner, meta.name, f.sha);
-      const size = Buffer.byteLength(content);
-      files.push({
+    }
+    // allSettled lets every in-flight fetch finish before a failure releases
+    // the claim, so stray workers cannot keep hitting GitHub afterwards.
+    const outcomes = await Promise.allSettled(
+      Array.from({ length: Math.min(concurrency, candidates.length) }, fetchWorker)
+    );
+    const failed = outcomes.find((o) => o.status === "rejected");
+    if (failed) throw failed.reason;
+
+    const files = candidates.map((f, idx) => {
+      const content = contents[idx];
+      return {
         repositoryId: repoDoc._id,
         ingestionVersion: claimedVersion,
         path: f.path,
         type: f.type,
-        size,
+        size: Buffer.byteLength(content),
         content,
-      });
-    }
+      };
+    });
 
     if (skipped > 0) console.warn(`Skipped ${skipped} file(s) over ${MAX_FILE_BYTES} bytes in ${meta.fullName}`);
+    console.log(
+      `[ingest] ${meta.fullName}: ${files.length} blobs in ${Date.now() - tBlobs}ms (concurrency ${concurrency}), total ${Date.now() - tIngest}ms`
+    );
 
     // Save new files under a new ingestion version. Do NOT delete old active files yet.
     await RepositoryFile.deleteMany({ repositoryId: repoDoc._id, ingestionVersion: claimedVersion });
