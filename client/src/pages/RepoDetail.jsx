@@ -108,23 +108,6 @@ export default function RepoDetail() {
   });
 
   useEffect(() => {
-    activeRepoId.current = id;
-    setPrepare({
-      running: false,
-      currentStep: null,
-      status: null,
-      error: null,
-      failedStep: null,
-      done: false,
-    });
-    setAnalysis(null);
-    setFileView(null);
-    setActiveTab("dashboard");
-    setMoreOpen(false);
-    setDataVersion(0);
-  }, [id]);
-
-  useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
