@@ -183,33 +183,50 @@ async function embedBatchWithRetry(batch, taskType) {
   }
 }
 
+const EMBED_CONCURRENCY = 3;
+
+async function embedOneBatch(batch, taskType) {
+  try {
+    return await embedBatchWithRetry(batch, taskType);
+  } catch (err) {
+    if (err instanceof DailyQuotaError) throw err;
+    if (err instanceof BatchFailureError && err.isTransient) {
+      throw new Error(
+        `Gemini embedding was repeatedly rate limited (429/503) — try again in a few minutes. ${err.message.slice(0, 120)}`
+      );
+    }
+    // Non-transient batch failure (e.g. one malformed item) → retry each item alone.
+    // NEVER used for 429/RESOURCE_EXHAUSTED — that would multiply traffic against an
+    // already-capped quota.
+    console.warn(`[embed] batchEmbedContents failed (${err.message}); falling back to single embedContent calls`);
+    const singles = [];
+    for (const text of batch) {
+      singles.push(await embedSingle(text, taskType));
+    }
+    return singles;
+  }
+}
+
 async function embedTexts(texts, taskType = "RETRIEVAL_DOCUMENT") {
   if (texts.length === 0) return [];
-  const all = [];
+  const batches = [];
   for (let i = 0; i < texts.length; i += BATCH_SIZE) {
-    const batch = texts.slice(i, i + BATCH_SIZE);
-    try {
-      const embeddings = await embedBatchWithRetry(batch, taskType);
-      all.push(...embeddings);
-    } catch (err) {
-      if (err instanceof DailyQuotaError) throw err;
-      if (err instanceof BatchFailureError && err.isTransient) {
-        throw new Error(
-          `Gemini embedding was repeatedly rate limited (429/503) — try again in a few minutes. ${err.message.slice(0, 120)}`
-        );
-      }
-      // Non-transient batch failure (e.g. one malformed item) → retry each item alone.
-      // NEVER used for 429/RESOURCE_EXHAUSTED — that would multiply traffic against an
-      // already-capped quota.
-      console.warn(`[embed] batchEmbedContents failed (${err.message}); falling back to single embedContent calls`);
-      for (const text of batch) {
-        all.push(await embedSingle(text, taskType));
-      }
-    }
-    // Brief pause between batches to stay under the per-minute item cap.
-    if (i + BATCH_SIZE < texts.length) await sleep(800);
+    batches.push(texts.slice(i, i + BATCH_SIZE));
   }
-  return all;
+  // Run a few batches concurrently (order preserved in the result). The
+  // per-minute quota retry in embedBatchWithRetry still throttles us if
+  // Gemini pushes back, so this speeds up the common case without removing
+  // that protection. Previously batches ran strictly one-at-a-time.
+  const results = new Array(batches.length);
+  let nextBatch = 0;
+  async function worker() {
+    while (nextBatch < batches.length) {
+      const idx = nextBatch++;
+      results[idx] = await embedOneBatch(batches[idx], taskType);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(EMBED_CONCURRENCY, batches.length) }, worker));
+  return results.flat();
 }
 
 // Embed a repo's chunks, skipping any whose (path, chunkIndex) already has a stored

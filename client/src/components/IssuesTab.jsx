@@ -48,7 +48,9 @@ export default function IssuesTab({ repoId }) {
   const [page, setPage] = useState(1);
   const [limit] = useState(50);
   const [typeFilter, setTypeFilter] = useState("");
-  const [severityFilter, setSeverityFilter] = useState("");
+  // Default view: important issues only (high + medium). Low-severity tips
+  // (missing-test/duplication heuristics) are hidden until asked for.
+  const [severityFilter, setSeverityFilter] = useState("high,medium");
   const [summary, setSummary] = useState(null);
   const [loading, setLoading] = useState(false);
   const [detecting, setDetecting] = useState(false);
@@ -145,9 +147,9 @@ export default function IssuesTab({ repoId }) {
     <div className="mt-4">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <h2 className="text-lg font-semibold">Issues & technical debt</h2>
+          <h2 className="text-lg font-semibold">Important issues</h2>
           <p className="mt-1 text-xs text-gray-500">
-            Deterministic detection (lint, complexity, missing-test heuristic, dependency risk, approximate duplication). AI explanation is on-demand only.
+            High and medium severity findings that usually need attention. Low-severity tips are hidden by default — pick “All severities” to see them.
           </p>
         </div>
         <button
@@ -213,16 +215,17 @@ export default function IssuesTab({ repoId }) {
           onChange={(e) => setSeverityFilter(e.target.value)}
           className="rounded-lg border border-gray-700 bg-gray-900 px-3 py-1.5 text-sm text-gray-200 focus:border-blue-500 focus:outline-none"
         >
+          <option value="high,medium">Important only (high + medium)</option>
+          <option value="high">High only</option>
+          <option value="medium">Medium only</option>
+          <option value="low">Low only (tips)</option>
           <option value="">All severities</option>
-          <option value="high">High</option>
-          <option value="medium">Medium</option>
-          <option value="low">Low</option>
         </select>
-        {(typeFilter || severityFilter) && (
+        {(typeFilter || severityFilter !== "high,medium") && (
           <button
             onClick={() => {
               setTypeFilter("");
-              setSeverityFilter("");
+              setSeverityFilter("high,medium");
             }}
             className="text-xs text-gray-500 hover:text-gray-300"
           >

@@ -39,6 +39,7 @@ async function setup({ githubImpl }) {
   const User = require("../models/User");
   const Repository = require("../models/Repository");
   const RepositoryFile = require("../models/RepositoryFile");
+  const Issue = require("../models/Issue");
   const repoRoutes = require("../routes/repos");
 
   const app = express();
@@ -59,7 +60,7 @@ async function setup({ githubImpl }) {
   const { port } = server.address();
   const baseUrl = `http://127.0.0.1:${port}`;
 
-  return { server, baseUrl, User, Repository, RepositoryFile };
+  return { server, baseUrl, User, Repository, RepositoryFile, Issue };
 }
 
 test("ingest: concurrent requests do not duplicate work (second gets 409 while first ingesting)", async (t) => {
@@ -357,4 +358,58 @@ test("files/by-path: a purged file is re-fetched and re-cached under the active 
   // Repository record itself is untouched by the re-cache.
   const repo = await Repository.findById(repoId).lean();
   assert.equal(repo.activeIngestionVersion, 1);
+});
+
+test("issues: severity accepts a comma list (important = high,medium)", async (t) => {
+  const mongo = await MongoMemoryServer.create();
+  await mongoose.connect(mongo.getUri());
+  t.after(async () => {
+    await mongoose.disconnect();
+    await mongo.stop();
+  });
+
+  const github = {
+    getRepo: async () => ({ id: "123" }),
+    getFileTree: async () => [],
+    getBlobContent: async () => "",
+    GitHubError: class GitHubError extends Error { constructor(status, message) { super(message); this.status = status; } },
+  };
+
+  const { server, baseUrl, User, Repository, Issue } = await setup({ githubImpl: github });
+  t.after(() => new Promise((r) => server.close(r)));
+
+  const user = await new User({ githubId: "1", username: "tester", avatarUrl: "x", accessToken: "tok" }).save();
+  const repo = await new Repository({
+    ownerUserId: user._id,
+    githubRepoId: "123",
+    owner: "octo",
+    name: "demo",
+    fullName: "octo/demo",
+    status: "complete",
+  }).save();
+
+  for (const severity of ["high", "medium", "low"]) {
+    await new Issue({
+      repositoryId: repo._id,
+      type: "lint",
+      severity,
+      filePath: "a.js",
+      message: `a ${severity} issue`,
+      detail: {},
+    }).save();
+  }
+
+  const important = await fetch(`${baseUrl}/api/repos/${repo._id}/issues?severity=high,medium`);
+  const importantData = await important.json();
+  assert.equal(important.status, 200, JSON.stringify(importantData));
+  assert.equal(importantData.total, 2);
+  assert.deepEqual(
+    importantData.issues.map((i) => i.severity).sort(),
+    ["high", "medium"]
+  );
+
+  const highOnly = await fetch(`${baseUrl}/api/repos/${repo._id}/issues?severity=high`);
+  const highData = await highOnly.json();
+  assert.equal(highData.total, 1);
+  assert.equal(highData.issues[0].severity, "high");
 });

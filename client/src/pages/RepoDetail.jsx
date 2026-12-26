@@ -30,6 +30,9 @@ export default function RepoDetail() {
   const [analysisError, setAnalysisError] = useState(null);
   const [activeTab, setActiveTab] = useState("dashboard");
   const [fileView, setFileView] = useState(null); // { path, content, size, error, loading }
+  const [updating, setUpdating] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState(null);
+  const [updateError, setUpdateError] = useState(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -63,6 +66,34 @@ export default function RepoDetail() {
       cancelled = true;
     };
   }, [id]);
+
+  // One button instead of hunting through tabs: analyse → detect issues →
+  // prepare embeddings, in order, with the current step shown to the user.
+  async function handleUpdateAll() {
+    setUpdating(true);
+    setUpdateError(null);
+    setUpdateStatus("Analysing code…");
+    try {
+      const data = await apiFetch(`/api/repos/${id}/analyze`, { method: "POST" });
+      setAnalysis(data);
+      setUpdateStatus("Finding important issues…");
+      await apiFetch(`/api/repos/${id}/detect-issues`, { method: "POST" });
+      setUpdateStatus("Preparing Ask (embeddings)…");
+      try {
+        await apiFetch(`/api/repos/${id}/embed`, { method: "POST" });
+      } catch (err) {
+        // 409 = embeddings already up to date; anything else is shown but
+        // doesn't undo the successful analysis above.
+        if (err.status !== 409) throw err;
+      }
+      setUpdateStatus("Done. Ask, Issues and Overview are up to date.");
+    } catch (err) {
+      setUpdateError(err.message);
+      setUpdateStatus(null);
+    } finally {
+      setUpdating(false);
+    }
+  }
 
   async function handleAnalyze() {
     setAnalyzing(true);
@@ -163,6 +194,19 @@ export default function RepoDetail() {
         </div>
       </div>
 
+      <div className="mt-4 flex flex-wrap items-center gap-3">
+        <button
+          onClick={handleUpdateAll}
+          disabled={updating}
+          className="rounded-lg bg-white px-4 py-2 text-sm font-semibold text-gray-950 transition hover:bg-gray-200 disabled:opacity-50"
+        >
+          {updating ? "Updating…" : "Update analysis"}
+        </button>
+        <span className="text-xs text-gray-500">Runs analysis, issue detection and Ask preparation in one go.</span>
+        {updateStatus && <span className="text-sm text-teal-300">{updateStatus}</span>}
+        {updateError && <span className="text-sm text-red-300">{updateError}</span>}
+      </div>
+
       <div className="mt-6 grid grid-cols-2 gap-x-6 gap-y-3 rounded-lg border border-gray-800 bg-gray-900 p-5 text-sm sm:grid-cols-3">
         {meta.map(([label, value]) => (
           <div key={label}>
@@ -174,13 +218,13 @@ export default function RepoDetail() {
 
       <div className="mt-8 flex gap-1 overflow-x-auto border-b border-gray-800">
         {[
-          ["dashboard", "Dashboard"],
+          ["dashboard", "Overview"],
+          ["ask", "Ask questions"],
+          ["issues", "Important issues"],
           ["files", "Files"],
           ["analysis", "Code analysis"],
-          ["architecture", "Architecture"],
-          ["issues", "Issues"],
-          ["ask", "Ask"],
-          ["docs", "Docs"],
+          ["architecture", "Structure"],
+          ["docs", "Documentation"],
         ].map(([key, label]) => (
           <button
             key={key}

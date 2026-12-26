@@ -1108,7 +1108,16 @@ router.get("/:id/issues", async (req, res, next) => {
 
     const match = { repositoryId: repoDoc._id };
     if (req.query.type) match.type = req.query.type;
-    if (req.query.severity) match.severity = req.query.severity;
+    if (req.query.severity) {
+      // Accept a single severity ("high") or a comma list ("high,medium")
+      // so the UI can default to "important only" without hiding the counts.
+      const severities = String(req.query.severity)
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => ["high", "medium", "low"].includes(s));
+      if (severities.length === 1) match.severity = severities[0];
+      else if (severities.length > 1) match.severity = { $in: severities };
+    }
 
     const pagePipeline = [
       { $match: match },
