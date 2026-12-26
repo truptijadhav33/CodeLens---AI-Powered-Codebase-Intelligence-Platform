@@ -14,14 +14,15 @@ const SKIP_EXTENSIONS = new Set([
   // media
   "mp3", "wav", "ogg", "mp4", "mov", "avi", "webm",
   // other binary
-  "pdf", "db", "sqlite", "map",
+  "pdf", "db", "sqlite", "map", "key", "pem", "p12", "pfx", "jks", "keystore",
   "lock",
 ]);
 
 const SKIP_FILENAMES = new Set([
-  "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "PDM.lock",
+  "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "PDM.lock", ".npmrc",
   "poetry.lock", "Pipfile.lock", "Cargo.lock", "go.sum",
   "composer.lock", "pubspec.lock", "Gemfile.lock", "flake.lock",
+  ".pypirc", ".netrc", ".htpasswd", "credentials.json", "service-account.json",
 ]);
 
 const KEEP_EXTENSIONS = new Set([
@@ -36,7 +37,7 @@ const KEEP_EXTENSIONS = new Set([
 const KEEP_FILENAMES = new Set([
   "Dockerfile", "Makefile", "docker-compose", "docker-compose.yml",
   "docker-compose.yaml", ".dockerignore", ".gitignore", ".gitattributes",
-  ".gitmodules", ".env.example", ".npmrc", ".prettierrc", ".eslintrc",
+  ".gitmodules", ".env.example", ".prettierrc", ".eslintrc",
 ]);
 
 function basename(path) {
@@ -56,8 +57,8 @@ function filterRepoFiles(entries) {
     .filter((e) => !SKIP_DIRECTORY.test(e.path))
     .filter((e) => {
       const name = basename(e.path);
-      if (KEEP_FILENAMES.has(name)) return true;
       if (SKIP_FILENAMES.has(name)) return false;
+      if (KEEP_FILENAMES.has(name)) return true;
       const ext = extname(e.path);
       if (SKIP_EXTENSIONS.has(ext)) return false;
       return KEEP_EXTENSIONS.has(ext);

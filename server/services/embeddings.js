@@ -1,5 +1,6 @@
 const crypto = require("crypto");
 const Chunk = require("../models/Chunk");
+const { redactSecrets } = require("./secretRedaction");
 
 const GEMINI_EMBED_MODEL = process.env.GEMINI_EMBED_MODEL || "gemini-embedding-2";
 const EMBEDDING_DIMENSION = 768;
@@ -252,9 +253,11 @@ async function embedChunks(chunkInputs, taskType = "RETRIEVAL_DOCUMENT") {
   const toEmbed = [];
   let skipped = 0;
 
-  for (const c of chunkInputs) {
+  for (const input of chunkInputs) {
+    const safeContent = redactSecrets(input.content);
+    const c = { ...input, content: safeContent };
     const ex = existingMap.get(`${c.path}\u0000${c.chunkIndex}`);
-    const cHash = c.contentHash || hashContent(c.content);
+    const cHash = hashContent(safeContent);
     const sameModel = ex && ex.embeddingModel === GEMINI_EMBED_MODEL;
     const reuse =
       ex &&

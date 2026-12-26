@@ -5,6 +5,7 @@ const { buildDependencyGraph } = require("./dependencyGraph");
 const { generateText } = require("./gemini");
 const { retrieveRelevantChunks } = require("./retrieval");
 const { activeFileFilter, activeVersionFilter } = require("./activeFiles");
+const { redactSecrets } = require("./secretRedaction");
 const { SRC_RE, TEST_FILE_RE } = require("./issueDetection");
 
 const SECTION_TYPES = ["overview", "architecture", "api", "modules", "setup", "contributing"];
@@ -522,14 +523,20 @@ const CONTEXT_BUILDERS = {
   contributing: buildContributingContext,
 };
 
+function buildSectionPrompt(sectionType, ctx) {
+  const buildPrompt = PROMPT_BUILDERS[sectionType];
+  if (!buildPrompt) throw new Error(`Unknown section type: ${sectionType}`);
+  const safeContext = { ...ctx, contextText: redactSecrets(ctx?.contextText || "") };
+  return buildPrompt(safeContext);
+}
+
 async function generateSection(repositoryId, sectionType, repoDoc) {
   const buildContext = CONTEXT_BUILDERS[sectionType];
-  const buildPrompt = PROMPT_BUILDERS[sectionType];
-  if (!buildContext || !buildPrompt) {
+  if (!buildContext || !PROMPT_BUILDERS[sectionType]) {
     throw new Error(`Unknown section type: ${sectionType}`);
   }
   const ctx = await buildContext(repositoryId, repoDoc);
-  const prompt = buildPrompt(ctx);
+  const prompt = buildSectionPrompt(sectionType, ctx);
   const result = await generateText(prompt, { temperature: 0.3, maxOutputTokens: 4096 });
   return { content: result.answer, sourceFiles: [...new Set(ctx.sourceFiles || [])] };
 }
@@ -543,5 +550,6 @@ function docIsFresh(doc, repoDoc) {
 module.exports = {
   SECTION_TYPES,
   generateSection,
+  buildSectionPrompt,
   docIsFresh,
 };

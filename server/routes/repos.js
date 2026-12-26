@@ -29,6 +29,7 @@ const { SECTION_TYPES, generateSection, docIsFresh } = require("../services/docG
 const { decryptToken } = require("../services/tokenEncryption");
 const { validateOwnerRepo } = require("../services/repoValidation");
 const { activeVersionFilter } = require("../services/activeFiles");
+const { redactSecrets } = require("../services/secretRedaction");
 
 const router = express.Router();
 
@@ -332,7 +333,8 @@ const SOURCE_REMOVED_REASON =
 // callers can fall back gracefully.
 async function refetchFileContent(token, repoDoc, path) {
   try {
-    const content = await github.getFileContent(token, repoDoc.owner, repoDoc.name, path, repoDoc.defaultBranch);
+    const fetchedContent = await github.getFileContent(token, repoDoc.owner, repoDoc.name, path, repoDoc.defaultBranch);
+    const content = redactSecrets(fetchedContent);
     return { ok: true, content, size: Buffer.byteLength(content) };
   } catch (err) {
     console.warn(`[refetch] ${repoDoc.fullName} ${path}: ${err.message}`);
@@ -561,7 +563,7 @@ router.post("/ingest", async (req, res, next) => {
     if (failed) throw failed.reason;
 
     const files = candidates.map((f, idx) => {
-      const content = contents[idx];
+      const content = redactSecrets(contents[idx]);
       return {
         repositoryId: repoDoc._id,
         ingestionVersion: claimedVersion,
