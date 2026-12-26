@@ -14,12 +14,13 @@ const app = express();
 const PORT = process.env.PORT || 5000;
 
 // How many proxies to trust when deriving req.ip from X-Forwarded-For.
-// Production chain: browser -> Vercel (edge/rewrite) -> Render (TLS proxy/LB)
-// -> this app, i.e. 2 hops. NEVER `true` (unbounded): any client-supplied
+// Production chain: browser -> Cloudflare (edge + egress) -> Render (TLS
+// proxy/LB) -> this app, i.e. 3 trusted hops (Render ::1, Render internal LB,
+// Cloudflare egress). NEVER `true` (unbounded): any client-supplied
 // X-Forwarded-For entries would then be trusted and req.ip spoofable, which
 // would defeat the /auth IP rate limiter. Override only if your deployment
 // chain changes (e.g. TRUST_PROXY_HOPS=0 for direct local runs).
-const trustProxyHopsRaw = process.env.TRUST_PROXY_HOPS ?? "2";
+const trustProxyHopsRaw = process.env.TRUST_PROXY_HOPS ?? "3";
 const TRUST_PROXY_HOPS = Number.parseInt(trustProxyHopsRaw, 10);
 if (!Number.isInteger(TRUST_PROXY_HOPS) || TRUST_PROXY_HOPS < 0 || TRUST_PROXY_HOPS > 5) {
   throw new Error(`TRUST_PROXY_HOPS must be an integer between 0 and 5, got: ${trustProxyHopsRaw}`);
@@ -65,6 +66,7 @@ app.use((req, res, next) => {
       xff: req.headers["x-forwarded-for"],
       remoteAddress: req.socket?.remoteAddress,
       trustProxyHops: TRUST_PROXY_HOPS,
+      envTrustProxyHops: process.env.TRUST_PROXY_HOPS ?? null,
     });
   }
   next();
