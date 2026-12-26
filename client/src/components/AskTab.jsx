@@ -79,11 +79,16 @@ export default function AskTab({ repoId, refreshKey = 0 }) {
   }
 
   if (embedStatus.embeddingStatus !== "complete") {
+    const preparing = embedStatus.embeddingStatus === "embedding";
     return (
       <div className="rounded-lg border border-amber-900/60 bg-amber-950/30 px-6 py-8 text-center">
-        <p className="text-sm font-medium text-amber-300">Ask is not ready yet</p>
+        <p className="text-sm font-medium text-amber-300">
+          {preparing ? "Preparing Ask…" : "Ask is not ready yet"}
+        </p>
         <p className="mt-1 text-xs text-amber-400/70">
-          Click Prepare above to analyse this repository and index its code for questions.
+          {preparing
+            ? "Indexing code in the background — check the progress above."
+            : "Click Prepare above to analyse this repository and index its code for questions."}
         </p>
       </div>
     );

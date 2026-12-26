@@ -189,6 +189,26 @@ export default function RepoDetail() {
     throw new Error("Analysis is still running. Wait a moment, then click Prepare again.");
   }
 
+  // Embedding returns 202 and runs in the background; poll status until done.
+  // A 409 means another tab/request already owns the run — attach to that job.
+  async function runEmbeddingAndWait() {
+    try {
+      await apiFetch(`/api/repos/${id}/embed`, { method: "POST" });
+    } catch (err) {
+      if (err.status !== 409) throw err;
+    }
+    const deadline = Date.now() + 10 * 60 * 1000;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 2500));
+      const status = await apiFetch(`/api/repos/${id}/embed-status`);
+      if (status.embeddingStatus === "complete") return status;
+      if (status.embeddingStatus === "failed") {
+        throw new Error(status.embeddingError || "Embedding failed. Click Retry to try again.");
+      }
+    }
+    throw new Error("Embedding is still running. Wait a moment, then click Prepare again.");
+  }
+
   // One Prepare button: analyse → find important issues → prepare Ask, in order.
   // A retry resumes from the step that failed so completed work isn't repeated.
   async function runPrepare(fromStep = 0) {
@@ -225,12 +245,7 @@ export default function RepoDetail() {
           currentStep: 2,
           status: `Step 3 of ${PREPARE_STEPS.length} — ${PREPARE_STEPS[2]}…`,
         }));
-        try {
-          await apiFetch(`/api/repos/${id}/embed`, { method: "POST" });
-        } catch (err) {
-          // 409 = embeddings already up to date.
-          if (err.status !== 409) throw err;
-        }
+        await runEmbeddingAndWait();
       }
       if (activeRepoId.current !== id) return;
       setDataVersion((v) => v + 1);

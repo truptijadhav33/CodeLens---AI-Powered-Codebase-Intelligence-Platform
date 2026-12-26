@@ -817,7 +817,111 @@ router.get("/:id/graph", async (req, res, next) => {
   }
 });
 
-// Chunk + embed eligible files for RAG (JS/TS + markdown). Delete-then-insert.
+function embedStaleBefore() {
+  const ms = parseInt(process.env.EMBED_STALE_MS || String(10 * 60 * 1000), 10);
+  return new Date(Date.now() - (Number.isFinite(ms) ? ms : 10 * 60 * 1000));
+}
+
+// Background embedding job. Publishes results only while it still owns the
+// embeddingRunId claim, so a superseded/stale worker cannot overwrite a newer run.
+async function runEmbeddingJob({ repoId, runId, activeVersion }) {
+  const t0 = Date.now();
+  try {
+    const current = await Repository.findOne({ _id: repoId, embeddingRunId: runId });
+    if (!current) return;
+
+    const repoFiles = await RepositoryFile.find({
+      repositoryId: repoId,
+      ...activeVersionFilter(activeVersion),
+    }).lean();
+    const eligibleFiles = repoFiles.filter((f) => isEligibleFile(f.path));
+
+    const analysisMap = new Map();
+    const analyses = await FileAnalysis.find({ repositoryId: repoId }).lean();
+    for (const a of analyses) analysisMap.set(a.path, a);
+
+    const allChunks = [];
+    for (const file of eligibleFiles) {
+      const analysis = analysisMap.get(file.path) || null;
+      const parts = chunkFile(file.content, file.path, analysis);
+      for (let i = 0; i < parts.length; i++) {
+        const content = parts[i];
+        allChunks.push({
+          repositoryId: repoId,
+          path: file.path,
+          chunkIndex: i,
+          content,
+          tokenCount: estimateTokens(content),
+          contentHash: hashContent(content),
+        });
+      }
+    }
+
+    if (allChunks.length === 0) throw new Error("Chunking produced no chunks");
+
+    // Reuse stored embeddings for unchanged chunks (content-hash skip) so iterative
+    // re-embeds do not burn daily Gemini quota; only changed/new chunks are embedded.
+    const { chunks: finalChunks, skipped, embedded } = await embedChunks(allChunks, "RETRIEVAL_DOCUMENT");
+
+    await Chunk.deleteMany({ repositoryId: repoId });
+    await insertDocsBatch(Chunk, finalChunks);
+
+    // Raw source is now redundant with chunk content, so drop it from
+    // RepositoryFile for every path we actually chunked. Non-chunked files
+    // (JSON, configs, unsupported languages) keep their stored source.
+    const chunkedPaths = await Chunk.distinct("path", { repositoryId: repoId });
+    const purgeResult = await RepositoryFile.deleteMany({
+      repositoryId: repoId,
+      path: { $in: chunkedPaths },
+      ...activeVersionFilter(activeVersion),
+    });
+
+    const result = {
+      chunksCreated: finalChunks.length,
+      chunksSkipped: skipped,
+      chunksEmbedded: embedded,
+      eligibleFiles: eligibleFiles.length,
+      filesPurged: purgeResult.deletedCount,
+      durationMs: Date.now() - t0,
+    };
+    const finished = await Repository.findOneAndUpdate(
+      { _id: repoId, embeddingRunId: runId, embeddingStatus: "embedding" },
+      {
+        $set: {
+          embeddingStatus: "complete",
+          embeddingCompletedAt: new Date(),
+          embeddingCount: finalChunks.length,
+          embeddingError: null,
+          embeddingResult: result,
+          embeddingRunId: null,
+        },
+      },
+      { returnDocument: "after" }
+    );
+    if (!finished) {
+      console.warn(`[embed] run ${runId} was superseded; results not published`);
+      return;
+    }
+    console.log(
+      `[embed] ${finished.fullName}: ${result.chunksCreated} chunks (${result.chunksEmbedded} embedded, ${result.chunksSkipped} reused) in ${result.durationMs}ms`
+    );
+  } catch (err) {
+    console.error("[embed] background job failed:", err.message);
+    try {
+      await Repository.findOneAndUpdate(
+        { _id: repoId, embeddingRunId: runId, embeddingStatus: "embedding" },
+        { $set: { embeddingStatus: "failed", embeddingError: err.message, embeddingRunId: null } }
+      );
+    } catch {
+      /* best-effort status update */
+    }
+  }
+}
+
+// Chunk + embed eligible files for RAG (JS/TS + markdown). Returns 202 and runs
+// in the background; poll GET /:id/embed-status for progress/results. An atomic
+// embeddingRunId claim prevents duplicate concurrent runs, with stale-claim
+// expiry and startup recovery for jobs orphaned by a server restart.
 router.post("/:id/embed", async (req, res, next) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id)) {
@@ -826,11 +930,22 @@ router.post("/:id/embed", async (req, res, next) => {
     const repoDoc = await Repository.findOne({ _id: req.params.id, ownerUserId: req.user._id });
     if (!repoDoc) return res.status(404).json({ error: "Repository not found" });
 
+    const staleBefore = embedStaleBefore();
+    const running =
+      repoDoc.embeddingStatus === "embedding" &&
+      repoDoc.embeddingStartedAt &&
+      repoDoc.embeddingStartedAt >= staleBefore;
+    if (running) {
+      return res.status(409).json({ error: "Embedding is already in progress. Please wait for it to finish." });
+    }
+
     const activeVersion = repoDoc.activeIngestionVersion ?? 0;
     const repoFiles = await RepositoryFile.find({
       repositoryId: repoDoc._id,
       ...activeVersionFilter(activeVersion),
-    }).lean();
+    })
+      .select({ path: 1, content: 1 })
+      .lean();
     const eligibleFiles = repoFiles.filter((f) => isEligibleFile(f.path));
     if (eligibleFiles.length === 0) {
       return res.status(400).json({ error: "No eligible files to embed (JS/TS or markdown required)." });
@@ -857,80 +972,39 @@ router.post("/:id/embed", async (req, res, next) => {
       return res.status(500).json({ error: "GEMINI_API_KEY is not configured on the server." });
     }
 
-    repoDoc.embeddingStatus = "embedding";
-    repoDoc.embeddingError = null;
-    await repoDoc.save();
+    const runId = new mongoose.Types.ObjectId().toString();
+    const claimed = await Repository.findOneAndUpdate(
+      {
+        _id: repoDoc._id,
+        ownerUserId: req.user._id,
+        $or: [
+          { embeddingStatus: { $ne: "embedding" } },
+          { embeddingStatus: "embedding", embeddingStartedAt: { $lt: staleBefore } },
+          { embeddingStatus: "embedding", embeddingStartedAt: { $exists: false } },
+        ],
+      },
+      {
+        $set: {
+          embeddingStatus: "embedding",
+          embeddingStartedAt: new Date(),
+          embeddingRunId: runId,
+          embeddingError: null,
+        },
+      },
+      { returnDocument: "after" }
+    );
 
-    try {
-      const analysisMap = new Map();
-      const analyses = await FileAnalysis.find({ repositoryId: repoDoc._id }).lean();
-      for (const a of analyses) analysisMap.set(a.path, a);
-
-      const allChunks = [];
-      for (const file of eligibleFiles) {
-        const analysis = analysisMap.get(file.path) || null;
-        const parts = chunkFile(file.content, file.path, analysis);
-        for (let i = 0; i < parts.length; i++) {
-          const content = parts[i];
-          allChunks.push({
-            repositoryId: repoDoc._id,
-            path: file.path,
-            chunkIndex: i,
-            content,
-            tokenCount: estimateTokens(content),
-            contentHash: hashContent(content),
-          });
-        }
-      }
-
-      if (allChunks.length === 0) {
-        throw new Error("Chunking produced no chunks");
-      }
-
-      // Reuse stored embeddings for unchanged chunks (content-hash skip) so iterative
-      // re-embeds do not burn daily Gemini quota; only changed/new chunks are embedded.
-      const { chunks: finalChunks, skipped, embedded } = await embedChunks(allChunks, "RETRIEVAL_DOCUMENT");
-
-      await Chunk.deleteMany({ repositoryId: repoDoc._id });
-      await insertDocsBatch(Chunk, finalChunks);
-
-      // Raw source is now redundant with chunk content, so drop it from
-      // RepositoryFile for every path we actually chunked. Non-chunked files
-      // (JSON, configs, unsupported languages) keep their stored source.
-      const chunkedPaths = await Chunk.distinct("path", { repositoryId: repoDoc._id });
-      const purgeResult = await RepositoryFile.deleteMany({
-        repositoryId: repoDoc._id,
-        path: { $in: chunkedPaths },
-        ...activeVersionFilter(activeVersion),
-      });
-      const filesPurged = purgeResult.deletedCount;
-
-      repoDoc.embeddingStatus = "complete";
-      repoDoc.embeddingCompletedAt = new Date();
-      repoDoc.embeddingCount = finalChunks.length;
-      await repoDoc.save();
-
-      res.status(201).json({
-        repository: serializeRepo(repoDoc),
-        model: GEMINI_EMBED_MODEL,
-        dimension: EMBEDDING_DIMENSION,
-        chunksCreated: finalChunks.length,
-        chunksSkipped: skipped,
-        chunksEmbedded: embedded,
-        eligibleFiles: eligibleFiles.length,
-        filesPurged,
-      });
-    } catch (err) {
-      repoDoc.embeddingStatus = "failed";
-      repoDoc.embeddingError = err.message;
-      await repoDoc.save();
-      if (err instanceof DailyQuotaError) {
-        // RPD quota resets at midnight Pacific — don't sit on retries that can't
-        // succeed today. Return a clean, actionable 429.
-        return res.status(429).json({ error: err.message });
-      }
-      throw err;
+    if (!claimed) {
+      return res.status(409).json({ error: "Embedding is already in progress. Please wait for it to finish." });
     }
+
+    runEmbeddingJob({
+      repoId: claimed._id,
+      runId,
+      activeVersion: claimed.activeIngestionVersion ?? 0,
+    }).catch((err) => console.error("Background embedding claim error:", err));
+
+    return res.status(202).json({ status: "embedding", repository: serializeRepo(claimed) });
   } catch (err) {
     next(err);
   }
@@ -946,7 +1020,10 @@ router.get("/:id/embed-status", async (req, res, next) => {
     res.json({
       embeddingStatus: repoDoc.embeddingStatus || "none",
       embeddingCount: chunkCount,
-      embeddingCompletedAt: repoDoc.embeddingCompletedAt,
+      embeddingStartedAt: repoDoc.embeddingStartedAt || null,
+      embeddingCompletedAt: repoDoc.embeddingCompletedAt || null,
+      embeddingError: repoDoc.embeddingError || null,
+      embeddingResult: repoDoc.embeddingResult || null,
       dimension: EMBEDDING_DIMENSION,
       model: GEMINI_EMBED_MODEL,
     });
