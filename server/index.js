@@ -11,6 +11,19 @@ const repoRoutes = require("./routes/repos");
 const app = express();
 const PORT = process.env.PORT || 5000;
 
+// How many proxies to trust when deriving req.ip from X-Forwarded-For.
+// Production chain: browser -> Vercel (edge/rewrite) -> Render (TLS proxy/LB)
+// -> this app, i.e. 2 hops. NEVER `true` (unbounded): any client-supplied
+// X-Forwarded-For entries would then be trusted and req.ip spoofable, which
+// would defeat the /auth IP rate limiter. Override only if your deployment
+// chain changes (e.g. TRUST_PROXY_HOPS=0 for direct local runs).
+const trustProxyHopsRaw = process.env.TRUST_PROXY_HOPS ?? "2";
+const TRUST_PROXY_HOPS = Number.parseInt(trustProxyHopsRaw, 10);
+if (!Number.isInteger(TRUST_PROXY_HOPS) || TRUST_PROXY_HOPS < 0 || TRUST_PROXY_HOPS > 5) {
+  throw new Error(`TRUST_PROXY_HOPS must be an integer between 0 and 5, got: ${trustProxyHopsRaw}`);
+}
+app.set("trust proxy", TRUST_PROXY_HOPS);
+
 app.use(helmet());
 app.use(
   cors({

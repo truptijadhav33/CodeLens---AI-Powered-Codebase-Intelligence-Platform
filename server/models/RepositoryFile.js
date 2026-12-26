@@ -12,6 +12,7 @@ const repositoryFileSchema = new mongoose.Schema(
       required: true,
       index: true,
     },
+    ingestionVersion: { type: Number, default: 0, index: true },
     path: { type: String, required: true },
     type: { type: String, default: "file" },
     size: { type: Number, default: 0 },
@@ -20,6 +21,7 @@ const repositoryFileSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
-repositoryFileSchema.index({ repositoryId: 1, path: 1 }, { unique: true });
+// Active-version uniqueness. Legacy docs may not have ingestionVersion; new writes do.
+repositoryFileSchema.index({ repositoryId: 1, ingestionVersion: 1, path: 1 }, { unique: true });
 
 module.exports = mongoose.model("RepositoryFile", repositoryFileSchema);

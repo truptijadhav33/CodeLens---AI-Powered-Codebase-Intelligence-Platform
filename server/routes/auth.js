@@ -3,10 +3,10 @@ const crypto = require("crypto");
 const jwt = require("jsonwebtoken");
 const User = require("../models/User");
 const requireAuth = require("../middleware/requireAuth");
+const { JWT_SECRET } = require("../lib/jwt");
 
 const router = express.Router();
 
-const JWT_SECRET = process.env.JWT_SECRET || "dev-secret-change-me";
 const CLIENT_ORIGIN = process.env.CLIENT_ORIGIN || "http://localhost:5173";
 const REDIRECT_URI =
   process.env.GITHUB_REDIRECT_URI || "http://localhost:5000/auth/github/callback";
@@ -21,6 +21,44 @@ const GITHUB_SCOPE = "repo";
 // cookie blocking). secure is still required in production (HTTPS only) but must
 // be false in dev where the cookie is served over http or it gets dropped.
 const IS_PRODUCTION = process.env.NODE_ENV === "production";
+
+const OAUTH_STATE_COOKIE = "oauth_state";
+const OAUTH_STATE_MAX_AGE_MS = 10 * 60 * 1000;
+
+function oauthStateCookieOptions() {
+  return {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: IS_PRODUCTION,
+    maxAge: OAUTH_STATE_MAX_AGE_MS,
+    path: "/",
+  };
+}
+
+const AUTH_RATE_LIMIT = 30;
+const AUTH_WINDOW_MS = 60 * 1000;
+const authRateStore = new Map();
+
+function checkAuthRateLimit(req) {
+  const key = req.ip || req.socket?.remoteAddress || "unknown";
+  const now = Date.now();
+  const stamps = (authRateStore.get(key) || []).filter((t) => now - t < AUTH_WINDOW_MS);
+  if (stamps.length >= AUTH_RATE_LIMIT) return false;
+  stamps.push(now);
+  authRateStore.set(key, stamps);
+  return true;
+}
+
+function authRateLimit(req, res, next) {
+  if (!checkAuthRateLimit(req)) {
+    return res.status(429).json({ error: "Too many auth requests. Please wait." });
+  }
+  next();
+}
+
+// Rate limiting applies ONLY to the OAuth initiation/callback routes (the
+// unauthenticated, abuse-prone surface). Authenticated routes (/me) and
+// /logout are deliberately not covered by this IP limiter.
 
 function setTokenCookie(res, token) {
   res.cookie("token", token, {
@@ -44,14 +82,10 @@ function clearTokenCookie(res) {
 
 // Redirects to GitHub's OAuth authorize screen. A random `state` value is set as
 // a short-lived cookie so the callback can reject cross-site request forgery.
-router.get("/github", (req, res) => {
+router.get("/github", authRateLimit, (req, res) => {
   const state = crypto.randomBytes(16).toString("hex");
 
-  res.cookie("oauth_state", state, {
-    httpOnly: true,
-    sameSite: "lax",
-    maxAge: 10 * 60 * 1000,
-  });
+  res.cookie(OAUTH_STATE_COOKIE, state, oauthStateCookieOptions());
 
   const params = new URLSearchParams({
     client_id: process.env.GITHUB_CLIENT_ID,
@@ -66,10 +100,15 @@ router.get("/github", (req, res) => {
 // GitHub redirects here after the user approves/denies. Exchanges the code for an
 // access token, upserts the User, issues a JWT (httpOnly cookie), and returns the
 // browser to the client.
-router.get("/github/callback", async (req, res) => {
+router.get("/github/callback", authRateLimit, async (req, res) => {
   const { code, state } = req.query;
-  const expectedState = req.cookies?.oauth_state;
-  res.clearCookie("oauth_state");
+  const expectedState = req.cookies?.[OAUTH_STATE_COOKIE];
+  // Clear with the exact same attributes used at set time, otherwise browsers can
+  // silently ignore the clear and leave a stale state cookie behind.
+  res.clearCookie(OAUTH_STATE_COOKIE, {
+    ...oauthStateCookieOptions(),
+    maxAge: undefined,
+  });
 
   if (!code || !state || state !== expectedState) {
     console.error("GitHub OAuth state mismatch or missing code");

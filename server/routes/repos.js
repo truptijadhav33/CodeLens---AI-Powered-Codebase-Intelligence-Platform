@@ -28,6 +28,7 @@ const Documentation = require("../models/Documentation");
 const { SECTION_TYPES, generateSection, docIsFresh } = require("../services/docGenerator");
 const { decryptToken } = require("../services/tokenEncryption");
 const { validateOwnerRepo } = require("../services/repoValidation");
+const { activeVersionFilter } = require("../services/activeFiles");
 
 const router = express.Router();
 
@@ -287,7 +288,9 @@ async function summarizeIssues(repositoryId) {
 // Pulls a bounded excerpt of a repository file around the issue's location so
 // the AI explanation is grounded in the actual code (no full-file blast).
 async function issueExcerpt(repositoryId, filePath, anchorLine) {
-  const file = await RepositoryFile.findOne({ repositoryId, path: filePath }).lean();
+  const repo = await Repository.findById(repositoryId).select({ activeIngestionVersion: 1 }).lean();
+  const version = repo?.activeIngestionVersion ?? 0;
+  const file = await RepositoryFile.findOne({ repositoryId, path: filePath, ...activeVersionFilter(version) }).lean();
   if (!file) return null;
   const lines = file.content.split("\n");
   const center = anchorLine
@@ -334,10 +337,15 @@ async function refetchFileContent(token, repoDoc, path) {
 // The complete set of files a repo knows about: docs still stored in
 // RepositoryFile (with content) plus paths that only survive as Chunk docs after
 // their raw source was purged (content === null, purged === true).
-async function repoFileInfos(repositoryId) {
+async function repoFileInfos(repositoryId, activeVersion) {
+  let version = activeVersion;
+  if (version === undefined) {
+    const repo = await Repository.findById(repositoryId).select({ activeIngestionVersion: 1 }).lean();
+    version = repo?.activeIngestionVersion ?? 0;
+  }
   const [files, chunkPaths] = await Promise.all([
-    RepositoryFile.find({ repositoryId })
-      .select({ path: 1, size: 1, content: 1 })
+    RepositoryFile.find({ repositoryId, ...activeVersionFilter(version) })
+      .select({ path: 1, size: 1, content: 1, ingestionVersion: 1 })
       .lean(),
     Chunk.distinct("path", { repositoryId }),
   ]);
@@ -363,6 +371,8 @@ router.get("/", async (req, res, next) => {
 // Fetch + store raw source content for a repository. Content is stored in the
 // RepositoryFile collection (one doc per file) so the Repository document stays
 // well under MongoDB's 16MB document cap.
+const INGEST_STALE_MS = parseInt(process.env.INGEST_STALE_MS || String(15 * 60 * 1000), 10);
+
 router.post("/ingest", async (req, res, next) => {
   const { owner, repo } = req.body || {};
 
@@ -378,52 +388,143 @@ router.post("/ingest", async (req, res, next) => {
   }
 
   let repoDoc = null;
+  let claimedVersion = null;
+  let claimedRunId = null;
+  let hadExisting = false;
+  let previousStatus = null;
+
+  // Release this run's claim without touching any newer run. Restores a
+  // previously-complete repository to complete (its active files are intact);
+  // otherwise marks the (new/stale) repository failed so it can be retried.
+  async function releaseClaim(errorMessage) {
+    if (!repoDoc?._id || !claimedRunId) return;
+    try {
+      if (claimedVersion != null) {
+        await RepositoryFile.deleteMany({ repositoryId: repoDoc._id, ingestionVersion: claimedVersion });
+      }
+      const restoreStatus = hadExisting && previousStatus === "complete" ? "complete" : "failed";
+      await Repository.findOneAndUpdate(
+        { _id: repoDoc._id, ingestionRunId: claimedRunId, status: "ingesting" },
+        { $set: { status: restoreStatus, errorMessage: errorMessage || null } }
+      );
+    } catch {
+      /* best-effort release; stale-claim expiry is the backstop */
+    }
+  }
 
   try {
     const token = decryptToken(req.user.accessToken);
     const meta = await github.getRepo(token, checked.owner, checked.repo);
-    const tree = await github.getFileTree(token, checked.owner, checked.repo, meta.defaultBranch);
 
+    const existing = await Repository.findOne({ ownerUserId: req.user._id, githubRepoId: meta.id }).lean();
+    hadExisting = Boolean(existing);
+    previousStatus = existing?.status ?? null;
+    const baseVersion = existing?.activeIngestionVersion ?? 0;
+    const nextVersion = baseVersion + 1;
+    const runId = new mongoose.Types.ObjectId().toString();
+    const staleBefore = new Date(Date.now() - INGEST_STALE_MS);
+
+    // Atomically claim the repo for ingestion. Allow claim when: no doc, not
+    // currently ingesting, or ingesting but the claim is stale (crashed run).
+    const claimed = await Repository.findOneAndUpdate(
+      {
+        ownerUserId: req.user._id,
+        githubRepoId: meta.id,
+        $or: [
+          { status: { $ne: "ingesting" } },
+          { status: "ingesting", ingestStartedAt: { $lt: staleBefore } },
+          { status: "ingesting", ingestStartedAt: { $exists: false } },
+        ],
+      },
+      {
+        $set: {
+          owner: meta.owner,
+          name: meta.name,
+          fullName: meta.fullName,
+          description: meta.description,
+          language: meta.language,
+          defaultBranch: meta.defaultBranch,
+          isPrivate: meta.isPrivate,
+          topics: meta.topics,
+          starCount: meta.starCount,
+          status: "ingesting",
+          ingestStartedAt: new Date(),
+          ingestionRunId: runId,
+          errorMessage: null,
+        },
+        $setOnInsert: {
+          ownerUserId: req.user._id,
+          githubRepoId: meta.id,
+          activeIngestionVersion: 0,
+        },
+      },
+      { upsert: true, returnDocument: "after" }
+    ).catch(async (err) => {
+      // Upsert race: another request inserted first. Retry as a plain claim.
+      if (err && err.code === 11000) {
+        return Repository.findOneAndUpdate(
+          {
+            ownerUserId: req.user._id,
+            githubRepoId: meta.id,
+            $or: [
+              { status: { $ne: "ingesting" } },
+              { status: "ingesting", ingestStartedAt: { $lt: staleBefore } },
+              { status: "ingesting", ingestStartedAt: { $exists: false } },
+            ],
+          },
+          {
+            $set: {
+              owner: meta.owner,
+              name: meta.name,
+              fullName: meta.fullName,
+              description: meta.description,
+              language: meta.language,
+              defaultBranch: meta.defaultBranch,
+              isPrivate: meta.isPrivate,
+              topics: meta.topics,
+              starCount: meta.starCount,
+              status: "ingesting",
+              ingestStartedAt: new Date(),
+              ingestionRunId: runId,
+              errorMessage: null,
+            },
+          },
+          { returnDocument: "after" }
+        );
+      }
+      throw err;
+    });
+
+    if (!claimed) {
+      // Exists and is actively ingesting (not stale).
+      const current = await Repository.findOne({ ownerUserId: req.user._id, githubRepoId: meta.id }).lean();
+      if (current && current.status === "ingesting") {
+        return res.status(409).json({ error: "Repository ingestion is already in progress. Please wait for it to finish." });
+      }
+      return res.status(409).json({ error: "Repository ingestion could not be claimed. Please retry." });
+    }
+
+    repoDoc = claimed;
+    claimedVersion = nextVersion;
+    claimedRunId = runId;
+
+    // Claim is held before any expensive GitHub fetch; failures below release it
+    // (via the guard returns here or the catch block) so the repo is not stuck.
+    const tree = await github.getFileTree(token, checked.owner, checked.repo, meta.defaultBranch);
     const filtered = filterRepoFiles(tree);
 
-    // Guard before fetching any content (cheap check using tree sizes).
+    // Guard before fetching any blob content (cheap check using tree sizes).
     if (filtered.length > MAX_REPO_FILES) {
-      return res.status(400).json({
-        error: `Repository has ${filtered.length} source files, exceeding MAX_REPO_FILES=${MAX_REPO_FILES}. Pick a smaller repository.`,
-      });
+      const message = `Repository has ${filtered.length} source files, exceeding MAX_REPO_FILES=${MAX_REPO_FILES}. Pick a smaller repository.`;
+      await releaseClaim(message);
+      return res.status(400).json({ error: message });
     }
     const cleanedTotalBytes = filtered.reduce((sum, f) => sum + f.size, 0);
     if (cleanedTotalBytes > MAX_REPO_SIZE_BYTES) {
-      return res.status(400).json({
-        error: `Repository source content is ~${(cleanedTotalBytes / (1024 * 1024)).toFixed(1)} MB, exceeding MAX_REPO_SIZE_MB=${MAX_REPO_SIZE_MB}. Pick a smaller repository.`,
-      });
+      const message = `Repository source content is ~${(cleanedTotalBytes / (1024 * 1024)).toFixed(1)} MB, exceeding MAX_REPO_SIZE_MB=${MAX_REPO_SIZE_MB}. Pick a smaller repository.`;
+      await releaseClaim(message);
+      return res.status(400).json({ error: message });
     }
-
-    repoDoc = await Repository.findOne({ ownerUserId: req.user._id, githubRepoId: meta.id });
-    if (!repoDoc) {
-      repoDoc = new Repository({
-        ownerUserId: req.user._id,
-        githubRepoId: meta.id,
-        owner: meta.owner,
-        name: meta.name,
-        fullName: meta.fullName,
-      });
-    }
-
-    repoDoc.set({
-      owner: meta.owner,
-      name: meta.name,
-      fullName: meta.fullName,
-      description: meta.description,
-      language: meta.language,
-      defaultBranch: meta.defaultBranch,
-      isPrivate: meta.isPrivate,
-      topics: meta.topics,
-      starCount: meta.starCount,
-      status: "ingesting",
-      errorMessage: null,
-    });
-    await repoDoc.save();
 
     // Fetch content before touching existing file docs so a fetch failure does
     // not wipe the previously-ingested files.
@@ -438,6 +539,7 @@ router.post("/ingest", async (req, res, next) => {
       const size = Buffer.byteLength(content);
       files.push({
         repositoryId: repoDoc._id,
+        ingestionVersion: claimedVersion,
         path: f.path,
         type: f.type,
         size,
@@ -447,25 +549,47 @@ router.post("/ingest", async (req, res, next) => {
 
     if (skipped > 0) console.warn(`Skipped ${skipped} file(s) over ${MAX_FILE_BYTES} bytes in ${meta.fullName}`);
 
-    // Replace stale files from any previous ingest.
-    await RepositoryFile.deleteMany({ repositoryId: repoDoc._id });
+    // Save new files under a new ingestion version. Do NOT delete old active files yet.
+    await RepositoryFile.deleteMany({ repositoryId: repoDoc._id, ingestionVersion: claimedVersion });
     await insertFilesBatch(repoDoc._id, files);
 
-    repoDoc.fileCount = files.length;
-    repoDoc.totalSizeBytes = files.reduce((sum, f) => sum + f.size, 0);
-    repoDoc.status = "complete";
-    repoDoc.ingestedAt = new Date();
-    await repoDoc.save();
+    const totalSizeBytes = files.reduce((sum, f) => sum + f.size, 0);
+    // Only switch the active version if this run still owns the claim.
+    const activated = await Repository.findOneAndUpdate(
+      { _id: repoDoc._id, ingestionRunId: claimedRunId, status: "ingesting" },
+      {
+        $set: {
+          fileCount: files.length,
+          totalSizeBytes,
+          status: "complete",
+          ingestedAt: new Date(),
+          activeIngestionVersion: claimedVersion,
+          errorMessage: null,
+        },
+      },
+      { returnDocument: "after" }
+    );
+
+    if (!activated) {
+      // A newer/stale-reclaimed run took over; do not overwrite it. Clean up our staged files.
+      await RepositoryFile.deleteMany({ repositoryId: repoDoc._id, ingestionVersion: claimedVersion });
+      return res.status(409).json({ error: "Ingestion was superseded by a newer run. Please retry." });
+    }
+
+    repoDoc = activated;
+
+    // Delete old versions only after the successful switch. $ne also matches
+    // legacy docs with no ingestionVersion field, so nothing stale remains.
+    await RepositoryFile.deleteMany({
+      repositoryId: repoDoc._id,
+      ingestionVersion: { $ne: claimedVersion },
+    });
 
     res.status(201).json({ repository: serializeRepo(repoDoc) });
   } catch (err) {
-    if (repoDoc && repoDoc._id) {
-      try {
-        await repoDoc.set({ status: "failed", errorMessage: err.message }).save();
-      } catch {
-        /* ignore secondary failure */
-      }
-    }
+    // Fetch/write failure after claiming: release the claim (restoring a
+    // previously-complete repo) and drop any staged files for this version.
+    await releaseClaim(err.message);
     if (err.status === 404) {
       return res.status(404).json({
         error: `Repository '${checked.owner}/${checked.repo}' was not found or is not accessible to your GitHub account.`,
@@ -670,7 +794,11 @@ router.post("/:id/embed", async (req, res, next) => {
     const repoDoc = await Repository.findOne({ _id: req.params.id, ownerUserId: req.user._id });
     if (!repoDoc) return res.status(404).json({ error: "Repository not found" });
 
-    const repoFiles = await RepositoryFile.find({ repositoryId: repoDoc._id }).lean();
+    const activeVersion = repoDoc.activeIngestionVersion ?? 0;
+    const repoFiles = await RepositoryFile.find({
+      repositoryId: repoDoc._id,
+      ...activeVersionFilter(activeVersion),
+    }).lean();
     const eligibleFiles = repoFiles.filter((f) => isEligibleFile(f.path));
     if (eligibleFiles.length === 0) {
       return res.status(400).json({ error: "No eligible files to embed (JS/TS or markdown required)." });
@@ -741,6 +869,7 @@ router.post("/:id/embed", async (req, res, next) => {
       const purgeResult = await RepositoryFile.deleteMany({
         repositoryId: repoDoc._id,
         path: { $in: chunkedPaths },
+        ...activeVersionFilter(activeVersion),
       });
       const filesPurged = purgeResult.deletedCount;
 
@@ -1400,12 +1529,17 @@ router.get("/:id/files/by-path", async (req, res, next) => {
       return res.status(400).json({ error: "path query parameter is required" });
     }
     const repoDoc = await Repository.findOne({ _id: req.params.id, ownerUserId: req.user._id })
-      .select({ owner: 1, name: 1, fullName: 1, defaultBranch: 1 })
+      .select({ owner: 1, name: 1, fullName: 1, defaultBranch: 1, activeIngestionVersion: 1 })
       .lean();
     if (!repoDoc) {
       return res.status(404).json({ error: "Repository not found" });
     }
-    const file = await RepositoryFile.findOne({ repositoryId: repoDoc._id, path })
+    const activeVersion = repoDoc.activeIngestionVersion ?? 0;
+    const file = await RepositoryFile.findOne({
+      repositoryId: repoDoc._id,
+      path,
+      ...activeVersionFilter(activeVersion),
+    })
       .select({ __v: 0, updatedAt: 0 })
       .lean();
     if (file) {
@@ -1428,10 +1562,17 @@ router.get("/:id/files/by-path", async (req, res, next) => {
       return res.status(410).json({ error: SOURCE_REMOVED_REASON });
     }
 
-    // Re-cache so subsequent views don't re-fetch from GitHub each time.
-    await RepositoryFile.deleteOne({ repositoryId: repoDoc._id, path });
+    // Re-cache under the active version so later reads (and re-ingests) see it
+    // as part of the current version. Delete-then-create also replaces any
+    // legacy doc that had no ingestionVersion field.
+    await RepositoryFile.deleteMany({
+      repositoryId: repoDoc._id,
+      path,
+      ...activeVersionFilter(activeVersion),
+    });
     await RepositoryFile.create({
       repositoryId: repoDoc._id,
+      ingestionVersion: activeVersion,
       path,
       type: "file",
       size: fetched.size,
@@ -1460,14 +1601,16 @@ router.get("/:id/files/:fileId", async (req, res, next) => {
       return res.status(404).json({ error: "File not found" });
     }
     const repoDoc = await Repository.findOne({ _id: req.params.id, ownerUserId: req.user._id })
-      .select({ _id: 1 })
+      .select({ _id: 1, activeIngestionVersion: 1 })
       .lean();
     if (!repoDoc) {
       return res.status(404).json({ error: "Repository not found" });
     }
+    const activeVersion = repoDoc.activeIngestionVersion ?? 0;
     const file = await RepositoryFile.findOne({
       _id: req.params.fileId,
       repositoryId: repoDoc._id,
+      ...activeVersionFilter(activeVersion),
     })
       .select({ __v: 0, updatedAt: 0 })
       .lean();

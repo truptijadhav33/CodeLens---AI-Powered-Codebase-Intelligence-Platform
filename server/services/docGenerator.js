@@ -4,6 +4,7 @@ const RepositoryFile = require("../models/RepositoryFile");
 const { buildDependencyGraph } = require("./dependencyGraph");
 const { generateText } = require("./gemini");
 const { retrieveRelevantChunks } = require("./retrieval");
+const { activeFileFilter, activeVersionFilter } = require("./activeFiles");
 const { SRC_RE, TEST_FILE_RE } = require("./issueDetection");
 
 const SECTION_TYPES = ["overview", "architecture", "api", "modules", "setup", "contributing"];
@@ -84,6 +85,7 @@ async function buildOverviewContext(repositoryId, repoDoc) {
   const readmeFile = await RepositoryFile.findOne({
     repositoryId,
     path: { $regex: /(^|\/)readme/i },
+    ...activeVersionFilter(repoDoc?.activeIngestionVersion ?? 0),
   }).lean().catch(() => null);
   const readmeContent = readmeFile ? boundedLines(readmeFile.content, 250) : null;
 
@@ -127,7 +129,8 @@ async function buildOverviewContext(repositoryId, repoDoc) {
 async function buildArchitectureContext(repositoryId) {
   const graph = await buildDependencyGraph(repositoryId);
   const analyses = await FileAnalysis.find({ repositoryId }).select({ path: 1 }).lean();
-  const files = await RepositoryFile.find({ repositoryId }).select({ path: 1 }).lean();
+  const versionFilter = await activeFileFilter(repositoryId);
+  const files = await RepositoryFile.find({ repositoryId, ...versionFilter }).select({ path: 1 }).lean();
 
   const topHubs = (graph.nodes || [])
     .filter((n) => n.type === "internal" && n.inDegree > 0)
@@ -201,9 +204,11 @@ async function buildApiContext(repositoryId) {
 
   const excerpts = [];
   const fileLookup = new Map();
+  const versionFilter = await activeFileFilter(repositoryId);
   const repoFiles = await RepositoryFile.find({
     repositoryId,
     path: { $in: picked.map((p) => p.path) },
+    ...versionFilter,
   }).lean();
   for (const f of repoFiles) fileLookup.set(f.path, f);
 
@@ -274,13 +279,16 @@ async function buildModulesContext(repositoryId) {
 }
 
 async function buildSetupContext(repositoryId) {
+  const versionFilter = await activeFileFilter(repositoryId);
   const pkgFiles = await RepositoryFile.find({
     repositoryId,
     path: { $regex: /package\.json$/ },
+    ...versionFilter,
   }).lean();
   const envFiles = await RepositoryFile.find({
     repositoryId,
     path: { $regex: /\.env[._]/i },
+    ...versionFilter,
   }).lean();
 
   const envExamples = envFiles.filter((f) => ENV_EXAMPLE_RE.test(path.basename(f.path)));
@@ -341,7 +349,8 @@ async function buildSetupContext(repositoryId) {
 
 async function buildContributingContext(repositoryId) {
   const analyses = await FileAnalysis.find({ repositoryId }).lean();
-  const allFiles = await RepositoryFile.find({ repositoryId }).select({ path: 1 }).lean();
+  const versionFilter = await activeFileFilter(repositoryId);
+  const allFiles = await RepositoryFile.find({ repositoryId, ...versionFilter }).select({ path: 1 }).lean();
   const filePaths = allFiles.map((f) => f.path);
 
   const testCount = filePaths.filter((p) => TEST_FILE_RE.test(p)).length;
@@ -352,6 +361,7 @@ async function buildContributingContext(repositoryId) {
   const pkgFile = await RepositoryFile.findOne({
     repositoryId,
     path: "package.json",
+    ...versionFilter,
   }).lean().catch(() => null);
 
   let scripts = {};

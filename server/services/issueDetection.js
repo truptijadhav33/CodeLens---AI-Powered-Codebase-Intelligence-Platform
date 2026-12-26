@@ -2,6 +2,7 @@ const path = require("path");
 const FileAnalysis = require("../models/FileAnalysis");
 const RepositoryFile = require("../models/RepositoryFile");
 const { buildDependencyGraph } = require("./dependencyGraph");
+const { activeFileFilter } = require("./activeFiles");
 
 // Configurable via env; matches the pattern used for MAX_REPO_FILES etc.
 const COMPLEXITY_THRESHOLD = parseInt(process.env.COMPLEXITY_THRESHOLD || "10", 10);
@@ -63,9 +64,10 @@ function sizeDiffIsClose(a, b) {
 
 // ---- Main entry -------------------------------------------------------------
 async function detectIssues(repositoryId) {
+  const versionFilter = await activeFileFilter(repositoryId);
   const [analyses, repoFiles, graph] = await Promise.all([
     FileAnalysis.find({ repositoryId }).lean(),
-    RepositoryFile.find({ repositoryId }).select({ path: 1 }).lean(),
+    RepositoryFile.find({ repositoryId, ...versionFilter }).select({ path: 1 }).lean(),
     buildDependencyGraph(repositoryId),
   ]);
 

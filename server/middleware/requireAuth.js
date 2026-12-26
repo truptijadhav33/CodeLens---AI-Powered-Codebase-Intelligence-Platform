@@ -1,7 +1,6 @@
 const jwt = require("jsonwebtoken");
 const User = require("../models/User");
-
-const JWT_SECRET = process.env.JWT_SECRET || "dev-secret-change-me";
+const { JWT_SECRET } = require("../lib/jwt");
 
 async function requireAuth(req, res, next) {
   const token = req.cookies?.token;

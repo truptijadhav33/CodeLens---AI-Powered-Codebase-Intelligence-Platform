@@ -1,6 +1,7 @@
 const path = require("path");
 const FileAnalysis = require("../models/FileAnalysis");
 const RepositoryFile = require("../models/RepositoryFile");
+const { activeFileFilter } = require("./activeFiles");
 
 const EXTENSIONS = [".js", ".jsx", ".ts", ".tsx"];
 const INDEX_SUFFIXES = EXTENSIONS.map((ext) => `/index${ext}`);
@@ -41,9 +42,10 @@ function resolveRelativeImport(importingFilePath, importStr, repoFileSet) {
 }
 
 async function buildDependencyGraph(repositoryId) {
+  const versionFilter = await activeFileFilter(repositoryId);
   const [analyses, repoFiles] = await Promise.all([
     FileAnalysis.find({ repositoryId }).select({ path: 1, imports: 1 }).lean(),
-    RepositoryFile.find({ repositoryId }).select({ path: 1 }).lean(),
+    RepositoryFile.find({ repositoryId, ...versionFilter }).select({ path: 1 }).lean(),
   ]);
 
   const repoFileSet = new Set(repoFiles.map((f) => f.path));

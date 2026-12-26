@@ -26,6 +26,9 @@ const repositorySchema = new mongoose.Schema(
       default: "pending",
     },
     ingestedAt: Date,
+    ingestStartedAt: Date,
+    ingestionRunId: String,
+    activeIngestionVersion: { type: Number, default: 0 },
     errorMessage: String,
     analysisStatus: {
       type: String,

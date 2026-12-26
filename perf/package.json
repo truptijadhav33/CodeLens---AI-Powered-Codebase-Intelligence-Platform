@@ -1,0 +1,12 @@
+{
+  "name": "codelens-perf",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Localhost-only load tests (autocannon). Not part of the app.",
+  "scripts": {
+    "load": "node load-test.cjs"
+  },
+  "devDependencies": {
+    "autocannon": "^9.0.0"
+  }
+}
