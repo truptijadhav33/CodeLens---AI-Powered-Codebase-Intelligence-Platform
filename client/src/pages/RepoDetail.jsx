@@ -470,7 +470,7 @@ export default function RepoDetail() {
             </table>
           </div>
 
-          {fileView && fileView.path === file.path && (
+          {fileView && (
             <div className="mt-3 rounded-lg border border-gray-800 bg-gray-950">
               <div className="flex items-center justify-between border-b border-gray-800 px-4 py-2">
                 <span className="font-mono text-xs text-gray-400">{fileView.path}</span>
