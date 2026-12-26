@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import apiFetch from "../lib/api";
 import { formatBytes, formatCount } from "../lib/format";
@@ -10,6 +10,19 @@ const ArchitectureGraph = lazy(() => import("../components/ArchitectureGraph"));
 const AskTab = lazy(() => import("../components/AskTab"));
 const DocsTab = lazy(() => import("../components/DocsTab"));
 
+const MAIN_TABS = [
+  ["dashboard", "Overview"],
+  ["ask", "Ask"],
+  ["issues", "Issues"],
+];
+const MORE_TABS = [
+  ["files", "Files"],
+  ["architecture", "Graph"],
+  ["docs", "Docs"],
+  ["analysis", "Code analysis"],
+];
+const PREPARE_STEPS = ["Analyzing code", "Finding important issues", "Preparing Ask"];
+
 function TabLoading() {
   return (
     <div className="mt-4 animate-pulse">
@@ -20,19 +33,96 @@ function TabLoading() {
   );
 }
 
+function PrepareProgress({ prepare }) {
+  if (!prepare.running && !prepare.done && !prepare.error) return null;
+
+  const completedThrough = prepare.done
+    ? PREPARE_STEPS.length
+    : prepare.running
+      ? prepare.currentStep
+      : prepare.failedStep ?? 0;
+
+  return (
+    <div className="mt-3 rounded-lg border border-gray-800 bg-gray-950 px-4 py-3">
+      <ol className="flex flex-wrap gap-x-6 gap-y-1 text-xs">
+        {PREPARE_STEPS.map((label, i) => {
+          const state =
+            prepare.done || i < completedThrough
+              ? "done"
+              : prepare.running && i === prepare.currentStep
+                ? "active"
+                : prepare.failedStep === i
+                  ? "failed"
+                  : "pending";
+          const marker =
+            state === "done" ? "✓" : state === "failed" ? "✕" : state === "active" ? "•" : String(i + 1);
+          const color =
+            state === "done"
+              ? "text-teal-300"
+              : state === "failed"
+                ? "text-red-300"
+                : state === "active"
+                  ? "text-white"
+                  : "text-gray-500";
+          return (
+            <li
+              key={label}
+              className={`flex items-center gap-1.5 ${color}`}
+              aria-current={state === "active" ? "step" : undefined}
+            >
+              <span className="font-semibold">{marker}</span>
+              <span>{label}</span>
+            </li>
+          );
+        })}
+      </ol>
+      {prepare.status && <p className="mt-2 text-sm text-teal-300">{prepare.status}</p>}
+      {prepare.error && (
+        <p className="mt-2 rounded border border-red-900 bg-red-950/40 px-3 py-2 text-sm text-red-300">
+          {prepare.error}
+        </p>
+      )}
+    </div>
+  );
+}
+
 export default function RepoDetail() {
   const { id } = useParams();
   const [repo, setRepo] = useState(null);
   const [files, setFiles] = useState(null);
   const [error, setError] = useState(null);
   const [analysis, setAnalysis] = useState(null);
-  const [analyzing, setAnalyzing] = useState(false);
-  const [analysisError, setAnalysisError] = useState(null);
   const [activeTab, setActiveTab] = useState("dashboard");
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreRef = useRef(null);
+  const activeRepoId = useRef(id);
   const [fileView, setFileView] = useState(null); // { path, content, size, error, loading }
-  const [updating, setUpdating] = useState(false);
-  const [updateStatus, setUpdateStatus] = useState(null);
-  const [updateError, setUpdateError] = useState(null);
+  const [dataVersion, setDataVersion] = useState(0);
+  const [prepare, setPrepare] = useState({
+    running: false,
+    currentStep: null,
+    status: null,
+    error: null,
+    failedStep: null,
+    done: false,
+  });
+
+  useEffect(() => {
+    activeRepoId.current = id;
+    setPrepare({
+      running: false,
+      currentStep: null,
+      status: null,
+      error: null,
+      failedStep: null,
+      done: false,
+    });
+    setAnalysis(null);
+    setFileView(null);
+    setActiveTab("dashboard");
+    setMoreOpen(false);
+    setDataVersion(0);
+  }, [id]);
 
   useEffect(() => {
     let cancelled = false;
@@ -67,8 +157,24 @@ export default function RepoDetail() {
     };
   }, [id]);
 
+  useEffect(() => {
+    if (!moreOpen) return;
+    function onPointerDown(e) {
+      if (moreRef.current && !moreRef.current.contains(e.target)) setMoreOpen(false);
+    }
+    function onKeyDown(e) {
+      if (e.key === "Escape") setMoreOpen(false);
+    }
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [moreOpen]);
+
   // Analysis runs in the background on the server (202 + poll) so large repos
-  // don't die on proxy timeouts. Polls until complete/failed.
+  // don't die on proxy timeouts.
   async function runAnalysisAndWait() {
     await apiFetch(`/api/repos/${id}/analyze`, { method: "POST" });
     const deadline = Date.now() + 4 * 60 * 1000;
@@ -77,50 +183,79 @@ export default function RepoDetail() {
       const data = await apiFetch(`/api/repos/${id}/analysis`);
       if (data.repository.analysisStatus === "complete") return data;
       if (data.repository.analysisStatus === "failed") {
-        throw new Error("Analysis failed on the server — check Render logs, then try again.");
+        throw new Error(data.repository.analysisError || "Analysis failed on the server. Click Retry to try again.");
       }
     }
-    throw new Error("Analysis is still running — wait a minute and reopen this tab.");
+    throw new Error("Analysis is still running. Wait a moment, then click Prepare again.");
   }
 
-  // One button instead of hunting through tabs: analyse → detect issues →
-  // prepare embeddings, in order, with the current step shown to the user.
-  async function handleUpdateAll() {
-    setUpdating(true);
-    setUpdateError(null);
-    setUpdateStatus("Analysing code…");
+  // One Prepare button: analyse → find important issues → prepare Ask, in order.
+  // A retry resumes from the step that failed so completed work isn't repeated.
+  async function runPrepare(fromStep = 0) {
+    if (prepare.running) return;
+    let step = fromStep;
+    setPrepare({
+      running: true,
+      currentStep: step,
+      status: `Step ${step + 1} of ${PREPARE_STEPS.length} — ${PREPARE_STEPS[step]}…`,
+      error: null,
+      failedStep: null,
+      done: false,
+    });
     try {
-      const data = await runAnalysisAndWait();
-      setAnalysis(data);
-      setUpdateStatus("Finding important issues…");
-      await apiFetch(`/api/repos/${id}/detect-issues`, { method: "POST" });
-      setUpdateStatus("Preparing Ask (embeddings)…");
-      try {
-        await apiFetch(`/api/repos/${id}/embed`, { method: "POST" });
-      } catch (err) {
-        // 409 = embeddings already up to date; anything else is shown but
-        // doesn't undo the successful analysis above.
-        if (err.status !== 409) throw err;
+      if (step === 0) {
+        const data = await runAnalysisAndWait();
+        setAnalysis(data);
+        step = 1;
       }
-      setUpdateStatus("Done. Ask, Issues and Overview are up to date.");
+      if (activeRepoId.current !== id) return;
+      if (step === 1) {
+        setPrepare((p) => ({
+          ...p,
+          currentStep: 1,
+          status: `Step 2 of ${PREPARE_STEPS.length} — ${PREPARE_STEPS[1]}…`,
+        }));
+        await apiFetch(`/api/repos/${id}/detect-issues`, { method: "POST" });
+        step = 2;
+      }
+      if (activeRepoId.current !== id) return;
+      if (step === 2) {
+        setPrepare((p) => ({
+          ...p,
+          currentStep: 2,
+          status: `Step 3 of ${PREPARE_STEPS.length} — ${PREPARE_STEPS[2]}…`,
+        }));
+        try {
+          await apiFetch(`/api/repos/${id}/embed`, { method: "POST" });
+        } catch (err) {
+          // 409 = embeddings already up to date.
+          if (err.status !== 409) throw err;
+        }
+      }
+      if (activeRepoId.current !== id) return;
+      setDataVersion((v) => v + 1);
+      setPrepare({
+        running: false,
+        currentStep: null,
+        status: "Ready — ask questions or review important issues.",
+        error: null,
+        failedStep: null,
+        done: true,
+      });
     } catch (err) {
-      setUpdateError(err.message);
-      setUpdateStatus(null);
-    } finally {
-      setUpdating(false);
-    }
-  }
-
-  async function handleAnalyze() {
-    setAnalyzing(true);
-    setAnalysisError(null);
-    try {
-      const data = await runAnalysisAndWait();
-      setAnalysis(data);
-    } catch (err) {
-      setAnalysisError(err.message);
-    } finally {
-      setAnalyzing(false);
+      if (activeRepoId.current !== id) return;
+      const detail =
+        err.status === 502
+          ? "The server timed out. Click Retry to continue from this step."
+          : err.message;
+      setPrepare({
+        running: false,
+        currentStep: null,
+        status: null,
+        error: `${PREPARE_STEPS[step]} failed: ${detail}`,
+        failedStep: step,
+        done: false,
+      });
     }
   }
 
@@ -181,6 +316,14 @@ export default function RepoDetail() {
     ["Ingested", repo.ingestedAt ? new Date(repo.ingestedAt).toLocaleString() : "—"],
   ];
 
+  const moreActive = MORE_TABS.find(([key]) => key === activeTab);
+  const tabClass = (isActive) =>
+    `shrink-0 whitespace-nowrap border-b-2 px-4 py-2 text-sm font-medium transition ${
+      isActive
+        ? "border-white text-white"
+        : "border-transparent text-gray-500 hover:text-gray-300"
+    }`;
+
   return (
     <div>
       <Link to="/my" className="text-sm text-gray-400 hover:text-white">
@@ -210,17 +353,20 @@ export default function RepoDetail() {
         </div>
       </div>
 
-      <div className="mt-4 flex flex-wrap items-center gap-3">
-        <button
-          onClick={handleUpdateAll}
-          disabled={updating}
-          className="rounded-lg bg-white px-4 py-2 text-sm font-semibold text-gray-950 transition hover:bg-gray-200 disabled:opacity-50"
-        >
-          {updating ? "Updating…" : "Update analysis"}
-        </button>
-        <span className="text-xs text-gray-500">Runs analysis, issue detection and Ask preparation in one go.</span>
-        {updateStatus && <span className="text-sm text-teal-300">{updateStatus}</span>}
-        {updateError && <span className="text-sm text-red-300">{updateError}</span>}
+      <div className="mt-4 rounded-lg border border-gray-800 bg-gray-900 px-4 py-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            onClick={() => runPrepare(prepare.failedStep ?? 0)}
+            disabled={prepare.running}
+            className="rounded-lg bg-white px-4 py-2 text-sm font-semibold text-gray-950 transition hover:bg-gray-200 disabled:opacity-50"
+          >
+            {prepare.running ? "Preparing…" : prepare.failedStep !== null ? "Retry" : "Prepare"}
+          </button>
+          <span className="text-xs text-gray-500">
+            Analyses the code, finds important issues and gets Ask ready — nothing runs until you click Prepare.
+          </span>
+        </div>
+        <PrepareProgress prepare={prepare} />
       </div>
 
       <div className="mt-6 grid grid-cols-2 gap-x-6 gap-y-3 rounded-lg border border-gray-800 bg-gray-900 p-5 text-sm sm:grid-cols-3">
@@ -232,33 +378,58 @@ export default function RepoDetail() {
         ))}
       </div>
 
-      <div className="mt-8 flex gap-1 overflow-x-auto border-b border-gray-800">
-        {[
-          ["dashboard", "Overview"],
-          ["ask", "Ask questions"],
-          ["issues", "Important issues"],
-          ["files", "Files"],
-          ["analysis", "Code analysis"],
-          ["architecture", "Structure"],
-          ["docs", "Documentation"],
-        ].map(([key, label]) => (
+      <div className="mt-8 flex gap-1 border-b border-gray-800">
+        {MAIN_TABS.map(([key, label]) => (
           <button
             key={key}
-            onClick={() => setActiveTab(key)}
-            className={`shrink-0 whitespace-nowrap border-b-2 px-4 py-2 text-sm font-medium transition ${
-              activeTab === key
-                ? "border-white text-white"
-                : "border-transparent text-gray-500 hover:text-gray-300"
-            }`}
+            onClick={() => {
+              setActiveTab(key);
+              setMoreOpen(false);
+            }}
+            className={tabClass(activeTab === key)}
           >
             {label}
           </button>
         ))}
+        <div ref={moreRef} className="relative shrink-0">
+          <button
+            onClick={() => setMoreOpen((open) => !open)}
+            aria-haspopup="menu"
+            aria-expanded={moreOpen}
+            className={tabClass(Boolean(moreActive))}
+          >
+            {moreActive ? `More · ${moreActive[1]}` : "More"} ▾
+          </button>
+          {moreOpen && (
+            <div
+              role="menu"
+              className="absolute left-0 top-full z-20 mt-1 w-48 rounded-lg border border-gray-700 bg-gray-900 py-1 shadow-xl"
+            >
+              {MORE_TABS.map(([key, label]) => (
+                <button
+                  key={key}
+                  role="menuitem"
+                  onClick={() => {
+                    setActiveTab(key);
+                    setMoreOpen(false);
+                  }}
+                  className={`block w-full px-4 py-2 text-left text-sm transition ${
+                    activeTab === key
+                      ? "bg-gray-800 text-white"
+                      : "text-gray-300 hover:bg-gray-800/60"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
 
       {activeTab === "dashboard" && (
         <div className="mt-4">
-          <DashboardTab repoId={id} onNavigate={setActiveTab} />
+          <DashboardTab repoId={id} onNavigate={setActiveTab} refreshKey={dataVersion} />
         </div>
       )}
 
@@ -327,99 +498,84 @@ export default function RepoDetail() {
 
       {activeTab === "analysis" && (
         <div>
-          <div className="mt-4 flex items-center justify-between">
-        <div>
-          <h2 className="text-lg font-semibold">Code analysis</h2>
-          <p className="mt-1 text-xs text-gray-500">
-            Deterministic parsing, complexity, and lint (ESLint) — JS/TS only.
-          </p>
-        </div>
-        <button
-          onClick={handleAnalyze}
-          disabled={analyzing}
-          className="rounded-lg bg-white px-4 py-2 text-sm font-semibold text-gray-950 transition hover:bg-gray-200 disabled:opacity-50"
-        >
-          {analyzing ? "Analyzing…" : "Run code analysis"}
-        </button>
-      </div>
+          <div className="mt-4">
+            <h2 className="text-lg font-semibold">Code analysis</h2>
+            <p className="mt-1 text-xs text-gray-500">
+              Deterministic parsing, complexity, and lint (ESLint) — JS/TS only. Run via the Prepare button above.
+            </p>
+          </div>
 
-      {analysisError && (
-        <div className="mt-4 rounded-lg border border-red-900 bg-red-950/40 px-4 py-3 text-sm text-red-300">
-          {analysisError}
-        </div>
-      )}
-
-      {analyzing && (
-        <p className="mt-4 text-sm text-gray-500">
-          Running parser + complexity + ESLint on {repo.fileCount} files…
-        </p>
-      )}
-
-      {analysis && (
-        <>
-          {analysis.summary.message && (
-            <div className="mt-4 rounded-lg border border-amber-900/60 bg-amber-950/30 px-4 py-3 text-sm text-amber-300">
-              {analysis.summary.message}
-            </div>
+          {!analysis && !prepare.running && (
+            <p className="mt-4 text-sm text-gray-500">
+              No analysis results yet — click Prepare above.
+            </p>
           )}
 
-          <div className="mt-4 grid gap-4 sm:grid-cols-4">
-            {[
-              ["Files analyzed", analysis.summary.analyzedFiles],
-              ["Unsupported", analysis.summary.unsupportedFiles],
-              ["Lint issues", analysis.summary.totalLintIssues],
-              ["Avg complexity", analysis.summary.averageComplexity],
-            ].map(([label, value]) => (
-              <div
-                key={label}
-                className="rounded-lg border border-gray-800 bg-gray-900 p-4"
-              >
-                <p className="text-xs text-gray-500">{label}</p>
-                <p className="mt-1 text-xl font-semibold">{value}</p>
-              </div>
-            ))}
-          </div>
+          {analysis && (
+            <>
+              {analysis.summary.message && (
+                <div className="mt-4 rounded-lg border border-amber-900/60 bg-amber-950/30 px-4 py-3 text-sm text-amber-300">
+                  {analysis.summary.message}
+                </div>
+              )}
 
-          <div className="mt-4 overflow-hidden rounded-lg border border-gray-800">
-            <table className="w-full text-left text-sm">
-              <thead className="bg-gray-900 text-xs uppercase tracking-wide text-gray-500">
-                <tr>
-                  <th className="px-4 py-3">Path</th>
-                  <th className="px-4 py-3">Language</th>
-                  <th className="px-4 py-3 text-right">Lines</th>
-                  <th className="px-4 py-3 text-right">Complexity</th>
-                  <th className="px-4 py-3 text-right">Lint issues</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-gray-800 bg-gray-950">
-                {analysis.files.length === 0 ? (
-                  <tr>
-                    <td colSpan={5} className="px-4 py-8 text-center text-gray-500">
-                      No JavaScript/TypeScript files to analyze.
-                    </td>
-                  </tr>
-                ) : (
-                  analysis.files.map((f) => (
-                    <tr key={f.path} className="font-mono hover:bg-gray-900">
-                      <td className="px-4 py-2 text-gray-300">{f.path}</td>
-                      <td className="px-4 py-2 text-gray-400">{f.language}</td>
-                      <td className="px-4 py-2 text-right text-gray-500">{f.linesOfCode}</td>
-                      <td className="px-4 py-2 text-right text-gray-500">{f.complexityScore}</td>
-                      <td
-                        className={`px-4 py-2 text-right ${
-                          f.lintIssueCount > 0 ? "text-red-400" : "text-gray-500"
-                        }`}
-                      >
-                        {f.lintIssueCount}
-                      </td>
+              <div className="mt-4 grid gap-4 sm:grid-cols-4">
+                {[
+                  ["Files analyzed", analysis.summary.analyzedFiles],
+                  ["Unsupported", analysis.summary.unsupportedFiles],
+                  ["Lint issues", analysis.summary.totalLintIssues],
+                  ["Avg complexity", analysis.summary.averageComplexity],
+                ].map(([label, value]) => (
+                  <div
+                    key={label}
+                    className="rounded-lg border border-gray-800 bg-gray-900 p-4"
+                  >
+                    <p className="text-xs text-gray-500">{label}</p>
+                    <p className="mt-1 text-xl font-semibold">{value}</p>
+                  </div>
+                ))}
+              </div>
+
+              <div className="mt-4 overflow-hidden rounded-lg border border-gray-800">
+                <table className="w-full text-left text-sm">
+                  <thead className="bg-gray-900 text-xs uppercase tracking-wide text-gray-500">
+                    <tr>
+                      <th className="px-4 py-3">Path</th>
+                      <th className="px-4 py-3">Language</th>
+                      <th className="px-4 py-3 text-right">Lines</th>
+                      <th className="px-4 py-3 text-right">Complexity</th>
+                      <th className="px-4 py-3 text-right">Lint issues</th>
                     </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        </>
-      )}
+                  </thead>
+                  <tbody className="divide-y divide-gray-800 bg-gray-950">
+                    {analysis.files.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="px-4 py-8 text-center text-gray-500">
+                          No JavaScript/TypeScript files to analyze.
+                        </td>
+                      </tr>
+                    ) : (
+                      analysis.files.map((f) => (
+                        <tr key={f.path} className="font-mono hover:bg-gray-900">
+                          <td className="px-4 py-2 text-gray-300">{f.path}</td>
+                          <td className="px-4 py-2 text-gray-400">{f.language}</td>
+                          <td className="px-4 py-2 text-right text-gray-500">{f.linesOfCode}</td>
+                          <td className="px-4 py-2 text-right text-gray-500">{f.complexityScore}</td>
+                          <td
+                            className={`px-4 py-2 text-right ${
+                              f.lintIssueCount > 0 ? "text-red-400" : "text-gray-500"
+                            }`}
+                          >
+                            {f.lintIssueCount}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
         </div>
       )}
 
@@ -433,14 +589,14 @@ export default function RepoDetail() {
 
       {activeTab === "issues" && (
         <div className="mt-4">
-          <IssuesTab repoId={id} />
+          <IssuesTab repoId={id} refreshKey={dataVersion} />
         </div>
       )}
 
       {activeTab === "ask" && (
         <div className="mt-4">
           <Suspense fallback={<TabLoading />}>
-            <AskTab repoId={id} />
+            <AskTab repoId={id} refreshKey={dataVersion} />
           </Suspense>
         </div>
       )}

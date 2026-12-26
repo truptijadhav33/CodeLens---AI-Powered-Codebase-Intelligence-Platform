@@ -752,7 +752,12 @@ router.get("/:id/analysis", async (req, res, next) => {
     const summary = buildAnalysisSummary(analysisDocs, totalFiles);
     summary.message = analysisMessage(summary);
     res.json({
-      repository: { id: String(repoDoc._id), analysisStatus: repoDoc.analysisStatus, analysisCompletedAt: repoDoc.analysisCompletedAt },
+      repository: {
+        id: String(repoDoc._id),
+        analysisStatus: repoDoc.analysisStatus,
+        analysisCompletedAt: repoDoc.analysisCompletedAt,
+        analysisError: repoDoc.analysisError || null,
+      },
       summary,
       files: analysisDocs.map(serializeAnalysisFile),
     });
