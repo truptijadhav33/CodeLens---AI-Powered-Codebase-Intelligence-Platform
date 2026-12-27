@@ -168,7 +168,9 @@ test("embed: background failure surfaces in status and can be retried", async (t
   const first = await fetch(`${baseUrl}/api/repos/${repo._id}/embed`, { method: "POST" });
   assert.equal(first.status, 202);
   const failed = await pollStatus(baseUrl, repo._id, "failed");
-  assert.match(failed.embeddingError, /daily quota exceeded/);
+  assert.equal(failed.embeddingError, "Embedding failed. Please retry.");
+  const failedDoc = await Repository.findById(repo._id).lean();
+  assert.match(failedDoc.embeddingError, /daily quota exceeded/, "internal failure detail remains available server-side");
 
   fail = false;
   const retry = await fetch(`${baseUrl}/api/repos/${repo._id}/embed`, { method: "POST" });

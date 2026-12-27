@@ -1,6 +1,7 @@
 const express = require("express");
 const mongoose = require("mongoose");
 const requireAuth = require("../middleware/requireAuth");
+const { isGitHubAuthFailure } = require("../middleware/errorHandler");
 const Repository = require("../models/Repository");
 const RepositoryFile = require("../models/RepositoryFile");
 const FileAnalysis = require("../models/FileAnalysis");
@@ -118,14 +119,14 @@ function serializeRepo(doc) {
     status: doc.status,
     activeIngestionVersion: doc.activeIngestionVersion ?? 0,
     ingestedAt: doc.ingestedAt,
-    errorMessage: doc.errorMessage,
+    errorMessage: doc.errorMessage ? "Repository operation failed. Please retry." : null,
     analysisStatus: doc.analysisStatus || "none",
     analysisCompletedAt: doc.analysisCompletedAt,
-    analysisError: doc.analysisError,
+    analysisError: doc.analysisError ? "Code analysis failed. Please retry." : null,
     embeddingStatus: doc.embeddingStatus || "none",
     embeddingCompletedAt: doc.embeddingCompletedAt,
     embeddingCount: doc.embeddingCount || 0,
-    embeddingError: doc.embeddingError,
+    embeddingError: doc.embeddingError ? "Embedding failed. Please retry." : null,
   };
 }
 
@@ -619,14 +620,16 @@ router.post("/ingest", async (req, res, next) => {
   } catch (err) {
     // Fetch/write failure after claiming: release the claim (restoring a
     // previously-complete repo) and drop any staged files for this version.
+    console.error("[ingest] request failed:", err);
     await releaseClaim(err.message);
+    if (isGitHubAuthFailure(err)) return next(err);
     if (err.status === 404) {
       return res.status(404).json({
         error: `Repository '${checked.owner}/${checked.repo}' was not found or is not accessible to your GitHub account.`,
       });
     }
     if (err.status >= 400 && err.status < 500) {
-      return res.status(err.status).json({ error: err.message });
+      return res.status(err.status).json({ error: "Repository could not be ingested. Check access and try again." });
     }
     next(err);
   }
@@ -665,13 +668,15 @@ router.get("/lookup", async (req, res, next) => {
       },
     });
   } catch (err) {
+    console.error("[lookup] request failed:", err);
+    if (isGitHubAuthFailure(err)) return next(err);
     if (err.status === 404) {
       return res.status(404).json({
         error: `Repository '${checked.owner}/${checked.repo}' was not found or is not accessible to your GitHub account.`,
       });
     }
     if (err.status >= 400 && err.status < 500) {
-      return res.status(err.status).json({ error: err.message });
+      return res.status(err.status).json({ error: "Repository lookup failed. Check access and try again." });
     }
     next(err);
   }
@@ -786,7 +791,7 @@ router.get("/:id/analysis", async (req, res, next) => {
         id: String(repoDoc._id),
         analysisStatus: repoDoc.analysisStatus,
         analysisCompletedAt: repoDoc.analysisCompletedAt,
-        analysisError: repoDoc.analysisError || null,
+        analysisError: repoDoc.analysisError ? "Code analysis failed. Please retry." : null,
       },
       summary,
       files: analysisDocs.map(serializeAnalysisFile),
@@ -971,7 +976,7 @@ router.post("/:id/embed", async (req, res, next) => {
     }
 
     if (!process.env.GEMINI_API_KEY) {
-      return res.status(500).json({ error: "GEMINI_API_KEY is not configured on the server." });
+      return res.status(503).json({ error: "The AI service is temporarily unavailable. Please try again later." });
     }
 
     const runId = new mongoose.Types.ObjectId().toString();
@@ -1024,7 +1029,7 @@ router.get("/:id/embed-status", async (req, res, next) => {
       embeddingCount: chunkCount,
       embeddingStartedAt: repoDoc.embeddingStartedAt || null,
       embeddingCompletedAt: repoDoc.embeddingCompletedAt || null,
-      embeddingError: repoDoc.embeddingError || null,
+      embeddingError: repoDoc.embeddingError ? "Embedding failed. Please retry." : null,
       embeddingResult: repoDoc.embeddingResult || null,
       dimension: EMBEDDING_DIMENSION,
       model: GEMINI_EMBED_MODEL,
@@ -1091,7 +1096,7 @@ router.post("/:id/ask", async (req, res, next) => {
     }
 
     if (!process.env.GEMINI_API_KEY) {
-      return res.status(500).json({ error: "GEMINI_API_KEY is not configured on the server." });
+      return res.status(503).json({ error: "The AI service is temporarily unavailable. Please try again later." });
     }
 
     const tTotal = Date.now();
@@ -1104,15 +1109,16 @@ router.post("/:id/ask", async (req, res, next) => {
       embedMs = retrieved.embedMs;
       vectorMs = retrieved.vectorMs;
     } catch (err) {
-      // If vector index missing or not ready, surface a clear error
       if (err instanceof DailyQuotaError) {
+        console.error("[ask] embedding quota failure:", err.detail || err);
         return res.status(429).json({ error: err.message });
       }
-      return res.status(500).json({ error: `Retrieval failed: ${err.message}. Ensure the Atlas Vector Search index "vector_index" exists and is Ready.` });
+      console.error("[ask] retrieval failed:", err);
+      return res.status(500).json({ error: "Unable to retrieve code context right now. Please try again later." });
     }
 
     if (relevantChunks.length === 0) {
-      return res.status(500).json({ error: "No relevant chunks retrieved — try re-embedding." });
+      return res.status(500).json({ error: "Unable to retrieve code context right now. Please try again later." });
     }
 
     const sourceFiles = [...new Set(relevantChunks.map((c) => c.path))];
@@ -1129,7 +1135,7 @@ router.post("/:id/ask", async (req, res, next) => {
       console.log(`[ask] embed: ${embedMs}ms, vectorSearch: ${vectorMs}ms, generateContent: ${genMs}ms (failed), total: ${totalMs}ms`);
       // Surface 503 as 503 so the UI can show "high demand, try again" instead of generic 500
       if (/503|UNAVAILABLE|high demand/.test(err.message)) {
-        return res.status(503).json({ error: "Gemini is currently overloaded (503). Please try again in a few seconds." });
+        return res.status(503).json({ error: "The AI service is temporarily unavailable. Please try again later." });
       }
       throw err;
     }
@@ -1301,7 +1307,7 @@ router.post("/:id/issues/:issueId/explain", async (req, res, next) => {
       return res.status(429).json({ error: "Rate limit: max 10 explanations per minute. Please wait." });
     }
     if (!process.env.GEMINI_API_KEY) {
-      return res.status(500).json({ error: "GEMINI_API_KEY is not configured on the server." });
+      return res.status(503).json({ error: "The AI service is temporarily unavailable. Please try again later." });
     }
 
     const primary = await issueExcerpt(repoDoc._id, issue.filePath, anchorLineFor(issue.toObject()));
@@ -1333,8 +1339,9 @@ router.post("/:id/issues/:issueId/explain", async (req, res, next) => {
         message: issue.message,
       });
     } catch (err) {
+      console.error("[issue-explain] generation failed:", err);
       if (/503|UNAVAILABLE|high demand/.test(err.message)) {
-        return res.status(503).json({ error: err.message });
+        return res.status(503).json({ error: "The AI service is temporarily unavailable. Please try again later." });
       }
       throw err;
     }
@@ -1417,7 +1424,7 @@ router.post("/:id/docs/generate", async (req, res, next) => {
     const needsGeneration = requested.filter((st) => !docIsFresh(existingByType.get(st), repoDoc));
 
     if (needsGeneration.length > 0 && !process.env.GEMINI_API_KEY) {
-      return res.status(500).json({ error: "GEMINI_API_KEY is not configured on the server." });
+      return res.status(503).json({ error: "The AI service is temporarily unavailable. Please try again later." });
     }
 
     const sections = [];
@@ -1442,7 +1449,8 @@ router.post("/:id/docs/generate", async (req, res, next) => {
         generated.push(st);
         sections.push(serializeDoc(doc));
       } catch (err) {
-        errors.push({ sectionType: st, error: err.message });
+        console.error(`[docs] section ${st} generation failed:`, err);
+        errors.push({ sectionType: st, error: "This documentation section could not be generated. Please try again later." });
         const fallback = existing
           ? serializeDoc(existing)
           : { sectionType: st, content: null, sourceFiles: [], generatedAt: null };
@@ -1483,7 +1491,7 @@ router.post("/:id/docs/:sectionType/regenerate", async (req, res, next) => {
       return res.status(429).json({ error: "Rate limit: max 5 documentation requests per minute. Please wait." });
     }
     if (!process.env.GEMINI_API_KEY) {
-      return res.status(500).json({ error: "GEMINI_API_KEY is not configured on the server." });
+      return res.status(503).json({ error: "The AI service is temporarily unavailable. Please try again later." });
     }
 
     const { content, sourceFiles } = await generateSection(repoDoc._id, sectionType, repoDoc);
@@ -1499,8 +1507,9 @@ router.post("/:id/docs/:sectionType/regenerate", async (req, res, next) => {
       message: `${sectionType} section regenerated.`,
     });
   } catch (err) {
+    console.error("[docs] section regeneration failed:", err);
     if (/503|UNAVAILABLE|high demand/i.test(err.message)) {
-      return res.status(503).json({ error: err.message });
+      return res.status(503).json({ error: "The AI service is temporarily unavailable. Please try again later." });
     }
     next(err);
   }
