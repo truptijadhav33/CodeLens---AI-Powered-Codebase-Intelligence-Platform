@@ -180,6 +180,52 @@ test("embed: background failure surfaces in status and can be retried", async (t
   assert.equal(done.embeddingError, null);
 });
 
+test("embed: re-run after raw chunked files were purged reuses existing chunks", async (t) => {
+  const mongo = await MongoMemoryServer.create();
+  await mongoose.connect(mongo.getUri());
+  t.after(async () => {
+    await mongoose.disconnect();
+    await mongo.stop();
+  });
+
+  let embedCalls = 0;
+  const { server, baseUrl, User, Repository, RepositoryFile, Chunk } = await setup({
+    embedChunks: async (chunks) => {
+      embedCalls++;
+      return { chunks: chunks.map((c) => ({ ...c, embedding: [0.1, 0.2] })), skipped: 0, embedded: chunks.length };
+    },
+  });
+  t.after(() => new Promise((r) => server.close(r)));
+  const { repo } = await seedRepo(User, Repository, RepositoryFile, {
+    embeddingStatus: "complete",
+    embeddingCompletedAt: new Date(),
+    embeddingCount: 1,
+  });
+
+  // Completed embeddings purge raw chunked source, leaving only non-chunked config.
+  await RepositoryFile.deleteMany({ repositoryId: repo._id, path: { $in: ["index.js", "README.md"] } });
+  await Chunk.create({
+    repositoryId: repo._id,
+    path: "index.js",
+    chunkIndex: 0,
+    content: "const a = 1;",
+    tokenCount: 3,
+    contentHash: "hash-1",
+    embedding: [0.1, 0.2],
+  });
+
+  const res = await fetch(`${baseUrl}/api/repos/${repo._id}/embed`, { method: "POST" });
+  const body = await res.json();
+  assert.equal(res.status, 200, JSON.stringify(body));
+  assert.equal(body.status, "complete");
+  assert.equal(embedCalls, 0, "existing chunks must be reused instead of re-embedding");
+
+  const status = await fetch(`${baseUrl}/api/repos/${repo._id}/embed-status`).then((r) => r.json());
+  assert.equal(status.embeddingStatus, "complete");
+  assert.equal(status.embeddingCount, 1);
+  assert.equal(await Chunk.countDocuments({ repositoryId: repo._id }), 1);
+});
+
 test("recovery: startup resets interrupted jobs so they can be re-run", async (t) => {
   const mongo = await MongoMemoryServer.create();
   await mongoose.connect(mongo.getUri());

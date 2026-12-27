@@ -954,11 +954,34 @@ router.post("/:id/embed", async (req, res, next) => {
       .select({ path: 1, content: 1 })
       .lean();
     const eligibleFiles = repoFiles.filter((f) => isEligibleFile(f.path));
+    const existingChunks = await Chunk.countDocuments({ repositoryId: repoDoc._id });
     if (eligibleFiles.length === 0) {
+      if (existingChunks > 0) {
+        // Raw source for chunked files is purged after a successful embed.
+        // Re-running Prepare has nothing new to chunk, so keep the existing
+        // embeddings rather than failing the whole one-click flow.
+        const completed = await Repository.findOneAndUpdate(
+          { _id: repoDoc._id, ownerUserId: req.user._id },
+          {
+            $set: {
+              embeddingStatus: "complete",
+              embeddingCompletedAt: new Date(),
+              embeddingCount: existingChunks,
+              embeddingError: null,
+              embeddingRunId: null,
+            },
+          },
+          { returnDocument: "after" }
+        );
+        return res.status(200).json({
+          status: "complete",
+          embeddingCount: existingChunks,
+          repository: serializeRepo(completed),
+        });
+      }
       return res.status(400).json({ error: "No eligible files to embed (JS/TS or markdown required)." });
     }
 
-    const existingChunks = await Chunk.countDocuments({ repositoryId: repoDoc._id });
     const force = req.query.force === "true";
     if (existingChunks > 0 && !force) {
       const stale =
