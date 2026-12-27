@@ -1,0 +1,10 @@
+# Synthetic credential fixtures used only to test redaction (not real secrets).
+87977d61715bebc016faf7554e33cb7807b137f8:server/test/secretRedaction.test.js:private-key:58
+87977d61715bebc016faf7554e33cb7807b137f8:server/test/secretRedaction.test.js:jwt:56
+87977d61715bebc016faf7554e33cb7807b137f8:server/test/secretRedaction.test.js:generic-api-key:52
+87977d61715bebc016faf7554e33cb7807b137f8:server/test/secretRedaction.test.js:generic-api-key:82
+87977d61715bebc016faf7554e33cb7807b137f8:server/test/secretRedaction.test.js:generic-api-key:138
+87977d61715bebc016faf7554e33cb7807b137f8:server/test/secretRedaction.test.js:generic-api-key:139
+87977d61715bebc016faf7554e33cb7807b137f8:server/test/secretRedaction.test.js:generic-api-key:140
+87977d61715bebc016faf7554e33cb7807b137f8:server/test/secretRedaction.test.js:generic-api-key:141
+87977d61715bebc016faf7554e33cb7807b137f8:server/test/secretRedaction.test.js:generic-api-key:190
