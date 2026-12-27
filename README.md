@@ -222,7 +222,3 @@ npm run build --prefix client
 - **Redaction is pattern-based.** It reduces accidental exposure but is not a guarantee; never commit live secrets, and rotate any credential that may have been exposed.
 - **AI output can be wrong.** RAG answers are limited to retrieved chunks, and generated docs should be reviewed before use.
 - **Gemini free-tier limits apply.** Daily embedding quota resets at midnight Pacific Time.
-
-## Status
-
-Prompt E security hardening (S1, S2, S3, S8), the one-click Prepare flow, background job hardening, and live deployment verification are complete. Remaining audit items are low severity or informational.
